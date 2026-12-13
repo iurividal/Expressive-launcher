@@ -166,6 +166,7 @@ object WallpaperBlur {
             sh = max(1, (dh / DOWNSCALE).roundToInt())
             wallWidth = dw
             small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+            if (custom != null && !custom.bitmap.hasAlpha()) small.setHasAlpha(false)
             drawable.setBounds(0, 0, sw, sh)
             drawable.draw(Canvas(small))
             // Для жидкого стекла: половинное разрешение и едва заметное смягчение — сквозь стекло всё видно чётко
@@ -210,44 +211,64 @@ object WallpaperBlur {
 }
 
 /** Тройное box-размытие (по виду близко к гауссову) в фоновом потоке, на маленьком растре — миллисекунды. */
-private object BoxBlur {
+internal object BoxBlur {
     fun blur(bitmap: Bitmap, radius: Int) {
-        val w = bitmap.width
-        val h = bitmap.height
-        val px = IntArray(w * h)
-        bitmap.getPixels(px, 0, w, 0, 0, w, h)
-        val tmp = IntArray(w * h)
-        repeat(3) {
-            pass(px, tmp, w, h, radius, horizontal = true)
-            pass(tmp, px, w, h, radius, horizontal = false)
-        }
-        bitmap.setPixels(px, 0, w, 0, 0, w, h)
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        blurPixels(pixels, width, height, radius)
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
     }
 
-    private fun pass(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean) {
-        val lines = if (horizontal) h else w
-        val len = if (horizontal) w else h
-        val div = 2 * r + 1
-        for (line in 0 until lines) {
-            var sa = 0; var sr = 0; var sg = 0; var sb = 0
-            fun at(i: Int): Int {
-                val k = i.coerceIn(0, len - 1)
-                return if (horizontal) src[line * w + k] else src[k * w + line]
+    internal fun blurPixels(pixels: IntArray, width: Int, height: Int, radius: Int) {
+        val count = 2 * radius + 1
+        val average = IntArray(255 * count + 1) { it / count }
+        // Pad one scanline with repeated edge pixels, then write averages directly into the image.
+        val line = IntArray(max(width, height) + 2 * radius)
+        repeat(3) {
+            for (row in 0 until height) {
+                pixels.copyInto(line, radius, row * width, (row + 1) * width)
+                blurLine(line, pixels, row * width, 1, width, radius, average)
             }
-            for (i in -r..r) {
-                val c = at(i)
-                sa += c ushr 24; sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF
+            for (column in 0 until width) {
+                for (y in 0 until height) line[radius + y] = pixels[column + y * width]
+                blurLine(line, pixels, column, width, height, radius, average)
             }
-            for (i in 0 until len) {
-                val out = ((sa / div) shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                if (horizontal) dst[line * w + i] = out else dst[i * w + line] = out
-                val add = at(i + r + 1)
-                val sub = at(i - r)
-                sa += (add ushr 24) - (sub ushr 24)
-                sr += ((add shr 16) and 0xFF) - ((sub shr 16) and 0xFF)
-                sg += ((add shr 8) and 0xFF) - ((sub shr 8) and 0xFF)
-                sb += (add and 0xFF) - (sub and 0xFF)
-            }
+        }
+    }
+
+    private fun blurLine(
+        line: IntArray, pixels: IntArray, start: Int, stride: Int,
+        length: Int, radius: Int, average: IntArray,
+    ) {
+        line.fill(line[radius], 0, radius)
+        line.fill(line[radius + length - 1], radius + length, 2 * radius + length)
+        var alpha = 0
+        var red = 0
+        var green = 0
+        var blue = 0
+        val diameter = radius * 2
+        for (i in 0 until diameter) {
+            val color = line[i]
+            alpha += color ushr 24
+            red += (color ushr 16) and 255
+            green += (color ushr 8) and 255
+            blue += color and 255
+        }
+        for (i in 0 until length) {
+            val incoming = line[i + diameter]
+            alpha += incoming ushr 24
+            red += (incoming ushr 16) and 255
+            green += (incoming ushr 8) and 255
+            blue += incoming and 255
+            pixels[start + i * stride] = (average[alpha] shl 24) or (average[red] shl 16) or
+                (average[green] shl 8) or average[blue]
+            val outgoing = line[i]
+            alpha -= outgoing ushr 24
+            red -= (outgoing ushr 16) and 255
+            green -= (outgoing ushr 8) and 255
+            blue -= outgoing and 255
         }
     }
 }
@@ -301,9 +322,12 @@ half4 main(float2 fc) {
         if (overlay > 0.5) return half4(half3(lift), half(lift));
         if (useImage > 0.5) {
             half4 c = back(hb + p * zoom);
+            float3 cRgb = float3(c.rgb);
+            float cLuma = dot(cRgb, float3(0.2126, 0.7152, 0.0722));
+            cRgb = clamp(mix(float3(cLuma), cRgb, 1.10), 0.0, 1.0);
             float ca = float(c.a) * (1.0 - tint.a) + tint.a;
             float oa = clamp(ca + lift, 0.0, 1.0);
-            return half4(half3(min(float3(c.rgb) * (1.0 - tint.a) + tint.rgb * tint.a + lift, float3(oa))), half(oa));
+            return half4(half3(min(cRgb * (1.0 - tint.a) + tint.rgb * tint.a + lift, float3(oa))), half(oa));
         }
         float oa = clamp(tint.a + lift, 0.0, 1.0);
         return half4(half3(min(tint.rgb * tint.a + lift, float3(oa))), half(oa));
@@ -330,7 +354,9 @@ half4 main(float2 fc) {
             img.r = back(base + off * (1.0 + chroma)).r;
             img.b = back(base + off * (1.0 - chroma)).b;
         }
-        img *= 1.0 + 0.12 * bend * facing;
+        float luma = dot(img, float3(0.2126, 0.7152, 0.0722));
+        img = clamp(mix(float3(luma), img, 1.14), 0.0, 1.0);
+        img *= 1.0 + 0.14 * bend * facing;
         // Картинка в премультиплицированном виде: под стеклом могут быть прозрачные места (живые обои)
         float ia = mid.a;
         a = ia * (1.0 - tint.a) + tint.a;
@@ -388,11 +414,12 @@ fun LiquidSurface(
      */
     frosted: Boolean = false,
     tintAlphaOverride: Float? = null,
+    clearTint: Color? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     Box(
         modifier
-            .liquidGlass(shape, color, alpha, overBlur, shadow, frosted, tintAlphaOverride = tintAlphaOverride)
+            .liquidGlass(shape, color, alpha, overBlur, shadow, frosted, tintAlphaOverride = tintAlphaOverride, clearTint = clearTint)
             // Содержимое не обрезается: вложенная жидкая кнопка (строка поиска в доке), когда её тянут,
             // выходит за край панели поверх интерфейса. Нажатие обрезается по форме внутри кнопки
             .then(if (blockTouches) Modifier.pointerInput(Unit) { } else Modifier),
@@ -422,6 +449,7 @@ fun Modifier.liquidGlass(
     overlay: Boolean = false,
     /** Явная плотность тонировки для всплывающих меню iOS 26 поверх стола (чтобы текст всегда читался). */
     tintAlphaOverride: Float? = null,
+    clearTint: Color? = null,
 ): Modifier {
     val spec = LocalThemeSpec.current
     val settings = LocalSettings.current
@@ -438,7 +466,7 @@ fun Modifier.liquidGlass(
     val libState = if (glass && !overlay && !nestedClear && !overHome && Build.VERSION.SDK_INT >= 33) LocalWallLiquid.current else null
     if (libState != null) return libraryGlass(
         libState, shape, color, frosted, overBlur, dark,
-        settings.glassOpacity, settings.glassHighlightStrength, tintAlphaOverride,
+        settings.glassOpacity, settings.glassHighlightStrength, settings.glassFluidity, tintAlphaOverride, clearTint,
     )
     if (!spec.lite && !overlay) {
         val context = LocalContext.current
@@ -497,13 +525,14 @@ fun Modifier.liquidGlass(
     // Матовые панели тонируются цветом поверхности темы (глубокий тональный оттенок, а не серая муть);
     // прозрачное стекло — почти бесцветным
     // Матовые панели тонируются цветом своего контейнера: цвета текста на них рассчитаны именно на него
-    val glassTint = (if (frosted) color else if (dark) Color(0xFF0C0D10) else Color.White).copy(alpha = tintAlpha)
+    val glassTint = (if (frosted) color else clearTint ?: if (dark) Color(0xFF0C0D10) else Color.White).copy(alpha = tintAlpha)
     val fill: Color = when {
         spec.lite -> color
         glass -> glassTint
         else -> color.copy(alpha = alpha)
     }
     val strength = settings.glassHighlightStrength
+    val fluidity = settings.glassFluidity
     // Обои под панелью:
     //  - стекло над столом — чёткие обои под снимком стола;
     //  - матовое стекло поверх размытого фона (настройки, меню приложений, выбор виджетов) — готовая размытая копия;
@@ -543,12 +572,6 @@ fun Modifier.liquidGlass(
                 drawPath(path, paint)
             }
             val stroke = 1.dp.toPx()
-            val shadowH = 8.dp.toPx()
-            val shadowPaint = if (glass && shadow && !overBlur) Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(0f, size.height, 0f, size.height + shadowH,
-                    android.graphics.Color.argb(if (dark) 60 else 28, 0, 0, 0), 0, Shader.TileMode.CLAMP)
-            } else null
-            val shadowRect = RectF(radius * 0.5f, size.height - shadowH * 0.2f, size.width - radius * 0.5f, size.height + shadowH)
             val wallMatrix = Matrix()
             val wallShader = liveFrame?.let { BitmapShader(it.image.asAndroidBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
             val snapMatrix = Matrix()
@@ -571,9 +594,9 @@ fun Modifier.liquidGlass(
                     val band = if (calm) 18.dp else if (frosted) 30.dp else 48.dp
                     val bend = if (calm) 4.dp else if (frosted) 16.dp else 26.dp
                     setFloatUniform("band", min(band.toPx(), half * 0.95f).coerceAtLeast(1f))
-                    setFloatUniform("bendPx", min(bend.toPx(), half * 0.85f))
-                    setFloatUniform("zoom", zoom)
-                    setFloatUniform("chroma", if (calm) 0f else if (frosted) 0.28f else 0.24f)
+                    setFloatUniform("bendPx", min(bend.toPx() * fluidity, half * 0.85f))
+                    setFloatUniform("zoom", 1f + (zoom - 1f) * fluidity)
+                    setFloatUniform("chroma", (if (calm) 0f else if (frosted) 0.28f else 0.24f) * fluidity)
                     setFloatUniform("spec", (strength * if (calm) 1.1f else 1f).coerceIn(0f, 1.5f))
                     setFloatUniform("overlay", if (overlay) 1f else 0f)
                     setFloatUniform("sheen", if (calm) 1f else 0f)
@@ -602,7 +625,6 @@ fun Modifier.liquidGlass(
             onDrawWithContent {
                 drawIntoCanvas { cv ->
                     val c = cv.nativeCanvas
-                    shadowPaint?.let { c.drawRoundRect(shadowRect, radius, radius, it) }
                     val pos = position.offset
                     val orig = homeBackdrop?.origin ?: Offset.Zero
                     val shift = liveFrame?.let { WallpaperBlur.parallax * (it.wallWidth - screenWidth).coerceAtLeast(0f) } ?: 0f
@@ -687,7 +709,7 @@ fun ThemedSurface(
         ) else Modifier
         LiquidSurface(
             shape, if (onClick != null && spec.glass) modifier.liquidPress() else modifier,
-            color = color, alpha = if (panelBlur) 0.66f else 0.86f, overBlur = overBlur, shadow = shadow && (spec.glass || spec.shadows),
+            color = color, alpha = if (panelBlur) 0.66f else 0.86f, overBlur = overBlur, shadow = !spec.glass && shadow && spec.shadows,
             contentColor = contentColor, frosted = frosted && spec.glass,
         ) {
             Box(Modifier.clip(shape).then(click), propagateMinConstraints = true) { content() }
@@ -714,70 +736,86 @@ fun ThemedSurface(
  * Касания не перехватываются — нажатие и прокрутка работают как обычно.
  */
 @Composable
-fun Modifier.liquidPress(enabled: Boolean = true, subtle: Boolean = false): Modifier {
+fun Modifier.liquidPress(enabled: Boolean = true, subtle: Boolean = false, draggablePanel: Boolean = false): Modifier {
     if (!enabled) return this
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val follow = remember { mutableStateOf(Offset.Zero) }
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val maxShift = with(density) { (if (subtle) 3.dp else 7.dp).toPx() }
+    val fluidity = if (LocalThemeSpec.current.glass) LocalSettings.current.glassFluidity.coerceAtMost(1.7f) else 1f
+    val maxShift = with(density) { (if (draggablePanel) 22.dp else if (subtle) 3.dp else 7.dp).toPx() } * fluidity
     val stretchRange = with(density) { (if (subtle) 120.dp else 96.dp).toPx() }
-    val pressScale = if (subtle) 0.016f else 0.032f
-    val stretchScale = if (subtle) 0.04f else 0.085f
-    val crossScale = if (subtle) 0.015f else 0.035f
-    val state = remember(maxShift, stretchRange) { LiquidPressState() }
+    val pressScale = (if (subtle || draggablePanel) 0.009f else 0.02f) * fluidity
+    val stretchScale = (if (subtle || draggablePanel) 0.018f else 0.045f) * fluidity
+    val crossScale = (if (subtle || draggablePanel) 0.015f else 0.035f) * fluidity
+    val state = remember(maxShift, stretchRange, draggablePanel) { LiquidPressState() }
     return this
         .pointerInput(state) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                fun rubber(v: Float) = maxShift * kotlin.math.tanh(v / (maxShift * 4.5f))
-                follow.value = Offset.Zero
-                val followJob = scope.launch {
-                    androidx.compose.runtime.snapshotFlow { follow.value }.collect { d ->
-                        state.dx.snapTo(rubber(d.x))
-                        state.dy.snapTo(rubber(d.y))
-                        state.sx.snapTo(kotlin.math.tanh(kotlin.math.abs(d.x) / stretchRange))
-                        state.sy.snapTo(kotlin.math.tanh(kotlin.math.abs(d.y) / stretchRange))
-                    }
-                }
-                scope.launch { state.press.animateTo(1f, androidx.compose.animation.core.spring(0.75f, 520f)) }
+                var dragging = false
+                state.release?.cancel()
+                state.delta = Offset.Zero
+                state.returnFraction = 1f
+                scope.launch { state.press.animateTo(1f, androidx.compose.animation.core.spring(0.9f, 520f)) }
                 try {
                     while (true) {
                         val ev = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
                         val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        val delta = c.position - down.position
+                        // Только у всплывающих меню. При перетягивании отменяем нажатие строки до Main.
+                        if (draggablePanel && !c.isConsumed && delta.getDistance() > viewConfiguration.touchSlop) dragging = true
+                        if (dragging) c.consume()
                         if (!c.pressed) break
+                        if (dragging) {
+                            state.delta = delta
+                            continue
+                        }
                         // Если родитель начал прокрутку, прекращаем тянуть кнопку за пальцем.
                         val handled = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
                             .changes.firstOrNull { it.id == down.id }
                         if (handled == null || (handled.isConsumed && handled.positionChangedIgnoreConsumed())) break
-                        follow.value = c.position - down.position
+                        state.delta = delta
                     }
                 } finally {
-                    followJob.cancel()
-                    val back = androidx.compose.animation.core.spring<Float>(0.74f, 420f)
+                    val back = androidx.compose.animation.core.spring<Float>(0.92f, 440f)
                     scope.launch { state.press.animateTo(0f, back) }
-                    scope.launch { state.dx.animateTo(0f, back) }
-                    scope.launch { state.dy.animateTo(0f, back) }
-                    scope.launch { state.sx.animateTo(0f, back) }
-                    scope.launch { state.sy.animateTo(0f, back) }
+                    if (state.delta != Offset.Zero) {
+                        state.release = scope.launch {
+                            androidx.compose.animation.core.animate(1f, 0f, animationSpec = back) { value, _ ->
+                                state.returnFraction = value
+                            }
+                            state.delta = Offset.Zero
+                        }
+                    }
                 }
             }
         }
         .graphicsLayer {
             val p = state.press.value
-            translationX = state.dx.value
-            translationY = state.dy.value
-            scaleX = 1f + pressScale * p + stretchScale * state.sx.value - crossScale * state.sy.value
-            scaleY = 1f + pressScale * p + stretchScale * state.sy.value - crossScale * state.sx.value
+            val delta = state.delta
+            if (delta == Offset.Zero || maxShift <= 0f) {
+                translationX = 0f
+                translationY = 0f
+                scaleX = 1f + pressScale * p
+                scaleY = scaleX
+                return@graphicsLayer
+            }
+            val resistance = if (draggablePanel) 2.6f else 4.5f
+            val fraction = state.returnFraction
+            val sx = kotlin.math.tanh(kotlin.math.abs(delta.x) / stretchRange) * fraction
+            val sy = kotlin.math.tanh(kotlin.math.abs(delta.y) / stretchRange) * fraction
+            translationX = maxShift * kotlin.math.tanh(delta.x / (maxShift * resistance)) * fraction
+            translationY = maxShift * kotlin.math.tanh(delta.y / (maxShift * resistance)) * fraction
+            scaleX = 1f + pressScale * p + stretchScale * sx - crossScale * sy
+            scaleY = 1f + pressScale * p + stretchScale * sy - crossScale * sx
         }
 }
 
 @Stable
 private class LiquidPressState {
     val press = androidx.compose.animation.core.Animatable(0f)
-    val dx = androidx.compose.animation.core.Animatable(0f)
-    val dy = androidx.compose.animation.core.Animatable(0f)
-    val sx = androidx.compose.animation.core.Animatable(0f)
-    val sy = androidx.compose.animation.core.Animatable(0f)
+    var delta by mutableStateOf(Offset.Zero)
+    var returnFraction by mutableFloatStateOf(1f)
+    var release: kotlinx.coroutines.Job? = null
 }
 
 /**
@@ -823,16 +861,18 @@ private fun Modifier.libraryGlass(
     dark: Boolean,
     opacity: Float,
     highlight: Float,
+    fluidity: Float,
     tintAlphaOverride: Float?,
+    clearTint: Color?,
 ): Modifier {
     // Параметры шейдера библиотеки заданы в долях меньшей стороны панели. Одинаковые доли давали у высокого дока
     // сдвиг ~90 dp у кромки (странное сжатие), а у тонкой строки поиска — почти ничего. Поэтому линзу задаём
     // в dp и пересчитываем под размер каждой панели: везде одинаковое, как в iOS, преломление у края
     val density = androidx.compose.ui.platform.LocalDensity.current
     var minDim by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
-    val band = with(density) { (if (frosted) 26.dp else 32.dp).toPx() }
-    val shift = with(density) { (if (frosted) 12.dp else if (nested) 14.dp else 18.dp).toPx() }
-    val rim = with(density) { 5.dp.toPx() }
+    val band = with(density) { (if (frosted) 18.dp else 22.dp).toPx() }
+    val shift = with(density) { (if (frosted) 8.dp else if (nested) 9.dp else 12.dp).toPx() }
+    val rim = with(density) { (if (frosted) 3.dp else 3.5.dp).toPx() }
     return this
         .onSizeChanged { minDim = kotlin.math.min(it.width, it.height).toFloat() }
         .liquid(state) {
@@ -841,13 +881,13 @@ private fun Modifier.libraryGlass(
             val m = minDim.coerceAtLeast(1f)
             // Полоса линзы — не глубже половины панели, чтобы середина оставалась ровной
             refraction = (band / m).coerceIn(0.05f, 0.5f)
-            curve = (shift / m).coerceIn(0.02f, 0.45f)
-            edge = (rim / m * highlight.coerceIn(0.3f, 1.4f)).coerceIn(0.005f, 0.2f)
-            dispersion = if (frosted) 0f else 0.22f
-            saturation = if (frosted) 1.05f else 1.12f
-            contrast = 1.05f
+            curve = (shift * fluidity / m).coerceIn(0.005f, 0.45f)
+            edge = (rim / m * highlight.coerceIn(0.3f, 1.4f)).coerceIn(0.005f, 0.22f)
+            dispersion = (if (frosted) 0.04f else 0.09f) * fluidity
+            saturation = if (frosted) 1.04f else 1.10f
+            contrast = 1.06f
             tint = if (frosted) color.copy(alpha = tintAlphaOverride ?: textPanelTint(opacity))
-            else (if (dark) Color.Black else Color.White).copy(alpha = tintAlphaOverride ?: (opacity * 0.25f).coerceIn(0.03f, 0.25f))
+            else (clearTint ?: if (dark) Color.Black else Color.White).copy(alpha = tintAlphaOverride ?: (opacity * 0.25f).coerceIn(0.03f, 0.25f))
         }
         // Блики на углах, как у значков, — у всех стеклянных панелей, включая настройки
         .cornerGlints(shape, highlight)

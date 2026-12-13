@@ -17,7 +17,10 @@ import java.io.File
 class LayoutStore(context: Context, private val scope: CoroutineScope) {
     private val file = File(context.filesDir, "layout.json")
     private val prefs = context.getSharedPreferences("layout_meta", Context.MODE_PRIVATE)
-    private val _items = MutableStateFlow(load())
+    private val backup = File(context.filesDir, "layout.json.bak")
+    private val savedItems = load()
+    internal val hasSavedLayout = savedItems != null
+    private val _items = MutableStateFlow(savedItems.orEmpty())
     val items: StateFlow<List<HomeItem>> = _items.asStateFlow()
     private var saveJob: Job? = null
 
@@ -51,7 +54,7 @@ class LayoutStore(context: Context, private val scope: CoroutineScope) {
         runCatching {
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(encode(items))
-            if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+            android.system.Os.rename(tmp.path, file.path)
         }
     }
 
@@ -65,14 +68,13 @@ class LayoutStore(context: Context, private val scope: CoroutineScope) {
     fun exportObject(): JSONObject = JSONObject(encode(_items.value))
 
     /** Повреждённый файл не должен оставить пустой стол: тогда берём прошлую удачную копию. */
-    private fun load(): List<HomeItem> {
-        val backup = File(file.parentFile, "${file.name}.bak")
+    private fun load(): List<HomeItem>? {
         val main = runCatching { if (file.exists()) decode(file.readText()) else null }.getOrNull()
         if (main != null) {
             runCatching { file.copyTo(backup, overwrite = true) }
             return main
         }
-        val restored = runCatching { if (backup.exists()) decode(backup.readText()) else null }.getOrNull() ?: return emptyList()
+        val restored = runCatching { if (backup.exists()) decode(backup.readText()) else null }.getOrNull() ?: return null
         runCatching { backup.copyTo(file, overwrite = true) }
         return restored
     }

@@ -4,7 +4,6 @@ import android.content.pm.ApplicationInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -14,13 +13,16 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,17 +32,26 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
+import com.example.expressivelauncher.ui.components.fadeUnderNavigationBar
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -49,6 +60,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -68,12 +80,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -87,9 +96,11 @@ import androidx.compose.ui.unit.sp
 import com.example.expressivelauncher.R
 import com.example.expressivelauncher.data.AppInfo
 import com.example.expressivelauncher.data.RecentApps
+import com.example.expressivelauncher.data.SearchEngines
 import com.example.expressivelauncher.data.SearchLogic
 import com.example.expressivelauncher.data.displayLabel
 import com.example.expressivelauncher.ui.LocalHaptics
+import com.example.expressivelauncher.ui.LocalSettings
 import com.example.expressivelauncher.ui.components.AppIconImage
 import com.example.expressivelauncher.ui.components.HapticGroup
 import com.example.expressivelauncher.ui.components.HapticKind
@@ -115,62 +126,66 @@ private data class LibraryPod(
 )
 
 /**
- * Библиотека приложений в стиле Apple HIG iOS 26 Liquid Glass (скриншот 1).
+ * Библиотека приложений Liquid Glass.
  * Используется и как основное меню приложений (свайп вверх в теме Liquid Glass),
  * и при зажатии кнопки «Поиск».
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppLibraryOverlay(
     apps: List<AppInfo>,
+    workTab: Boolean?,
+    onSwitchProfile: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onLaunch: (AppInfo, Rect?) -> Unit,
     onMenu: (AppInfo, Rect) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenSettings: (() -> Unit)? = null,
+    onWebSearch: ((String) -> Unit)? = null,
     focusSearchSignal: Int = 0,
     autoFocusSearch: Boolean = false,
-    resetSignal: Int = 0,
-    active: Boolean = true,
+    active: Boolean,
+    menuOpen: Boolean,
 ) {
     val context = LocalContext.current
     val haptics = LocalHaptics.current
+    val settings = LocalSettings.current
+    val engine = SearchEngines[settings.searchEngine.coerceIn(SearchEngines.indices)]
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
     var searchFocused by remember { mutableStateOf(false) }
-    var expandedPod by remember { mutableStateOf<LibraryPod?>(null) }
-
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    val gridState = rememberLazyGridState()
+    val density = LocalDensity.current
     LaunchedEffect(Unit) { RecentApps.load(context) }
-    LaunchedEffect(focusSearchSignal, autoFocusSearch) {
-        if (focusSearchSignal > 0 || autoFocusSearch) {
-            kotlinx.coroutines.delay(140)
-            runCatching { focusRequester.requestFocus() }
-        }
-    }
-    LaunchedEffect(resetSignal) {
-        if (resetSignal > 0) {
+    LaunchedEffect(active, focusSearchSignal, autoFocusSearch) {
+        if (!active) {
             query = ""
-            expandedPod = null
-            focusManager.clearFocus(force = true)
+            expandedId = null
+            if (searchFocused) focusManager.clearFocus(force = true)
+            gridState.scrollToItem(0)
+        } else if (focusSearchSignal > 0 || autoFocusSearch) {
+            focusRequester.requestFocus()
         }
     }
+
     val recentKeys = RecentApps.keys
-
-    if (active) {
-        BackHandler {
-            when {
-                expandedPod != null -> expandedPod = null
-                query.isNotEmpty() -> {
-                    query = ""
-                    focusManager.clearFocus()
-                }
-                else -> onDismiss()
-            }
+    val pods by androidx.compose.runtime.key(apps) {
+        produceState(emptyList<LibraryPod>(), apps, recentKeys) {
+            value = withContext(Dispatchers.Default) { buildLibraryPods(apps, recentKeys) }
         }
     }
-
-    val pods by produceState(emptyList<LibraryPod>(), apps, recentKeys) {
-        value = withContext(Dispatchers.Default) {
-            buildLibraryPods(context.packageManager, apps, recentKeys)
+    LaunchedEffect(workTab) { gridState.scrollToItem(0) }
+    val expandedPod = pods.firstOrNull { it.id == expandedId }
+    BackHandler(enabled = active && !menuOpen) {
+        when {
+            expandedPod != null -> expandedId = null
+            query.isNotEmpty() || searchFocused -> {
+                query = ""
+                focusManager.clearFocus()
+            }
+            else -> onDismiss()
         }
     }
 
@@ -180,13 +195,13 @@ fun AppLibraryOverlay(
 
     val libLiquid = rememberLiquidState()
     val canLib = Build.VERSION.SDK_INT >= 33
-    // Появление библиотеки: контент плавно выплывает снизу, без чёрных прямоугольников по краям
-    val appear = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        appear.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 340f))
-    }
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val cardTint = if (dark) Color(0xFF202024) else Color(0xFFF9F9FB)
+    val cardInk = if (dark) Color.White else Color(0xFF1C1C1E)
     var lastExpandedPod by remember { mutableStateOf<LibraryPod?>(null) }
-    if (expandedPod != null) lastExpandedPod = expandedPod
+    LaunchedEffect(expandedPod) {
+        if (expandedPod != null) lastExpandedPod = expandedPod else expandedId = null
+    }
     val podFocus by animateFloatAsState(
         targetValue = if (expandedPod != null) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.84f, stiffness = 380f),
@@ -198,7 +213,7 @@ fun AppLibraryOverlay(
             .fillMaxSize()
             .then(
                 if (active) Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                    if (expandedPod != null) expandedPod = null else onDismiss()
+                    if (expandedPod != null) expandedId = null else onDismiss()
                 } else Modifier
             ),
     ) {
@@ -207,7 +222,11 @@ fun AppLibraryOverlay(
             Modifier
                 .fillMaxSize()
                 .then(if (canLib) Modifier.liquefiable(libLiquid) else Modifier)
-                .blurredWallpaperBackground(Color(0xFF182030).copy(alpha = 0.45f), scrim = 0.14f),
+                .blurredWallpaperBackground(
+                    fallback = cardTint.copy(alpha = 0.88f),
+                    scrim = if (dark) 0.52f else 0.61f,
+                    scrimColor = if (dark) Color.Black else cardTint,
+                ),
         )
 
         CompositionLocalProvider(
@@ -218,100 +237,120 @@ fun AppLibraryOverlay(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val v = appear.value
                     val bgScale = 1f - 0.06f * podFocus
-                    alpha = v * (1f - 0.62f * podFocus)
+                    alpha = 1f - 0.62f * podFocus
                     scaleX = bgScale
                     scaleY = bgScale
-                    translationY = (1f - v) * 22.dp.toPx()
                 }
-                .windowInsetsPadding(WindowInsets.systemBars)
+                .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .imePadding()
                 .padding(horizontal = 18.dp),
         ) {
             Spacer(Modifier.height(10.dp))
 
-            // Верхняя настоящая Liquid Glass капсула «Q Библиотека приложений» (без сплошной обводки, с liquidPress)
-            val pillShape = CircleShape
-            LiquidSurface(
-                shape = pillShape,
-                color = Color.White,
-                alpha = 0.22f,
-                frosted = false,
-                shadow = false,
-                blockTouches = false,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .graphicsLayer {
-                        val v = appear.value
-                        scaleX = 0.94f + 0.06f * v
-                        scaleY = scaleX
-                    }
-                    .liquidPress(),
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 16.dp),
-                    contentAlignment = Alignment.Center,
+                LiquidSurface(
+                    shape = CircleShape,
+                    clearTint = cardTint,
+                    tintAlphaOverride = if (dark) 0.48f else 0.60f,
+                    shadow = false,
+                    blockTouches = false,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).liquidPress(),
                 ) {
                     BasicTextField(
                         value = query,
                         onValueChange = { query = it },
                         singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color.White),
-                        cursorBrush = SolidColor(Color.White),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = cardInk),
+                        cursorBrush = SolidColor(cardInk),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = {
-                            searchResults.firstOrNull()?.let { onLaunch(it, null) }
+                            val trimmed = query.trim()
+                            val autoMatch = settings.autoLaunchSingle && searchResults.isNotEmpty() &&
+                                (searchResults.size == 1 || searchResults.first().sortKey.startsWith(trimmed.lowercase()))
+                            when {
+                                autoMatch -> onLaunch(searchResults.first(), null)
+                                trimmed.isNotEmpty() && onWebSearch != null -> onWebSearch(engine.url(trimmed))
+                                else -> searchResults.firstOrNull()?.let { onLaunch(it, null) }
+                            }
                         }),
                         modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
                             .onFocusChanged { searchFocused = it.isFocused },
                         decorationBox = { inner ->
-                            if (query.isEmpty() && !searchFocused) {
-                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Row(
+                                Modifier.padding(start = 16.dp, end = if (query.isEmpty()) 16.dp else 0.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Search, null, tint = cardInk, modifier = Modifier.size(21.dp))
+                                Box(Modifier.weight(1f)) {
+                                    if (query.isEmpty()) Text(
+                                        stringResource(if (searchFocused) R.string.search_apps else R.string.app_library_title),
+                                        color = cardInk.copy(alpha = 0.96f),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                     inner()
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.88f), modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            stringResource(R.string.app_library_title),
-                                            color = Color.White.copy(alpha = 0.90f),
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
                                 }
-                            } else {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Box(Modifier.weight(1f)) {
-                                        if (query.isEmpty()) Text(
-                                            stringResource(R.string.search),
-                                            modifier = Modifier.padding(start = 4.dp),
-                                            color = Color.White.copy(alpha = 0.72f),
-                                            style = MaterialTheme.typography.bodyLarge,
-                                        )
-                                        inner()
-                                    }
-                                    if (query.isNotEmpty()) {
-                                        IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Rounded.Close, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(18.dp))
-                                        }
+                                if (query.isNotEmpty()) {
+                                    IconButton(onClick = { query = "" }) {
+                                        Icon(Icons.Rounded.Close, stringResource(R.string.clear_search), tint = cardInk)
                                     }
                                 }
                             }
                         },
                     )
                 }
+                if (onOpenSettings != null) {
+                    LiquidSurface(
+                        shape = CircleShape,
+                        clearTint = cardTint,
+                        tintAlphaOverride = if (dark) 0.48f else 0.60f,
+                        shadow = false,
+                        blockTouches = false,
+                        modifier = Modifier.size(48.dp).liquidPress().clip(CircleShape).clickable {
+                            haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                            onOpenSettings()
+                        },
+                    ) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Settings, stringResource(R.string.home_settings), tint = cardInk)
+                        }
+                    }
+                }
             }
 
-            Spacer(Modifier.height(18.dp))
+            if (workTab != null) {
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth().background(cardTint.copy(alpha = 0.60f), CircleShape).padding(3.dp)) {
+                    for (work in listOf(false, true)) {
+                        val selected = workTab == work
+                        Box(
+                            Modifier.weight(1f).heightIn(min = 40.dp).clip(CircleShape)
+                                .background(if (selected) cardInk else Color.Transparent)
+                                .selectable(selected, role = Role.Tab) {
+                                    haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                    onSwitchProfile(work)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                stringResource(if (work) R.string.profile_work else R.string.profile_personal),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) cardTint else cardInk,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
 
+            val navInset = WindowInsets.navigationBars.exclude(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
             AnimatedContent(
                 targetState = query.isNotBlank(),
                 transitionSpec = {
@@ -319,76 +358,126 @@ fun AppLibraryOverlay(
                         (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.97f))
                 },
                 label = "librarySearchSwitch",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).fadeUnderNavigationBar(navInset),
             ) { searching ->
             if (searching) {
-                // Алфавитный / поисковый список в читаемом матовом стекле (работает и на светлых, и на тёмных обоях)
-                val listShape = RoundedCornerShape(28.dp)
-                val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-                val cardTint = if (dark) Color(0xFF1C1D24) else Color(0xFFF6F7FB)
-                val cardInk = if (dark) Color.White else Color(0xFF1C1C1E)
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                LiquidSurface(
-                    shape = listShape,
-                    color = cardTint,
-                    alpha = 0.82f,
-                    frosted = true,
-                    shadow = true,
-                    modifier = Modifier.fillMaxWidth(),
+                val trimmed = query.trim()
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 18.dp + navInset),
                 ) {
-                    if (searchResults.isEmpty()) {
-                        Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
-                            Text(stringResource(R.string.nothing_found), color = cardInk.copy(alpha = 0.65f))
+                    itemsIndexed(searchResults, key = { _, app -> app.key }) { index, app ->
+                        val top = if (index == 0) 24.dp else 0.dp
+                        val bottom = if (index == searchResults.lastIndex) 24.dp else 0.dp
+                        val shape = RoundedCornerShape(top, top, bottom, bottom)
+                        Row(
+                            Modifier.fillMaxWidth().clip(shape).background(cardTint.copy(alpha = 0.90f))
+                                .bouncyClickable(
+                                    { rect ->
+                                        haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                        val start = rect.left + with(density) { 16.dp.toPx() }
+                                        val side = with(density) { 42.dp.toPx() }
+                                        onLaunch(app, Rect(start, rect.center.y - side / 2, start + side, rect.center.y + side / 2))
+                                    },
+                                    { rect -> onMenu(app, rect) },
+                                )
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            AppIconImage(app, 42.dp)
+                            Text(
+                                app.displayLabel, color = cardInk, style = MaterialTheme.typography.titleMedium,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                    } else {
-                        LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
-                            items(searchResults, key = { it.key }) { app ->
-                                var itemRect by remember { mutableStateOf<Rect?>(null) }
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .liquidPress()
-                                        .onGloballyPositioned { itemRect = it.boundsInRoot() }
-                                        .clickable {
-                                            haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                            onLaunch(app, itemRect)
+                    }
+                    if (onWebSearch != null && trimmed.isNotEmpty()) {
+                        item(key = "web") {
+                            val webShape = RoundedCornerShape(24.dp)
+                            val divider = cardInk.copy(alpha = 0.10f)
+                            Box(Modifier.padding(top = 12.dp).background(cardTint.copy(alpha = 0.90f), webShape)) {
+                                Column(Modifier.fillMaxWidth().clip(webShape)) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .liquidPress()
+                                            .clickable {
+                                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                                onWebSearch(engine.url(trimmed))
+                                            }
+                                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        EngineMark(engine, Modifier.size(36.dp))
+                                        Text(
+                                            stringResource(R.string.search_web, trimmed, engine.name),
+                                            color = cardInk,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(0.7.dp).background(divider))
+                                    FlowRow(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        for (alt in SearchEngines) {
+                                            val isCur = alt.name == engine.name
+                                            val chipBg = if (isCur) Color(alt.color).copy(alpha = 0.22f) else cardInk.copy(alpha = 0.08f)
+                                            Row(
+                                                Modifier
+                                                    .clip(CircleShape)
+                                                    .background(chipBg)
+                                                    .clickable {
+                                                        haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                                        onWebSearch(alt.url(trimmed))
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                EngineMark(alt, Modifier.size(18.dp))
+                                                Text(
+                                                    alt.name,
+                                                    color = cardInk,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = if (isCur) FontWeight.SemiBold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                )
+                                            }
                                         }
-                                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    AppIconImage(app, 44.dp)
-                                    Text(
-                                        app.displayLabel,
-                                        color = cardInk,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                }
             } else {
-                // Сетка 2 столбца крупных стеклянных папок категорий (как на скриншоте 4)
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
+                    columns = GridCells.Adaptive(132.dp),
+                    state = gridState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 28.dp),
+                    contentPadding = PaddingValues(bottom = 18.dp + navInset),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    itemsIndexed(pods, key = { _, pod -> pod.id }) { index, pod ->
+                    items(pods, key = { it.id }) { pod ->
                         LibraryPodCard(
                             pod = pod,
-                            index = index,
+                            ink = cardInk,
+                            dark = dark,
                             onLaunch = onLaunch,
                             onMenu = onMenu,
                             onExpand = {
                                 haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                expandedPod = pod
+                                expandedId = pod.id
                             },
                         )
                     }
@@ -408,18 +497,21 @@ fun AppLibraryOverlay(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.36f))
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { expandedPod = null }
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { expandedId = null }
                     .windowInsetsPadding(WindowInsets.systemBars)
-                    .padding(22.dp),
+                    .padding(16.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 val modalShape = RoundedCornerShape(36.dp)
+                val darkModal = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                val modalBg = if (darkModal) Color(0xFF1C1E26) else Color.White
+                val modalInk = if (darkModal) Color.White else Color(0xFF1C1C1E)
                 LiquidSurface(
                     shape = modalShape,
-                    color = Color.White,
-                    alpha = 0.24f,
+                    color = modalBg,
+                    tintAlphaOverride = 0.88f,
                     frosted = true,
-                    shadow = true,
+                    shadow = false,
                     modifier = Modifier
                         .fillMaxWidth()
                         .animateEnterExit(
@@ -434,40 +526,46 @@ fun AppLibraryOverlay(
                         ),
                 ) {
                     Column(
-                        Modifier.padding(20.dp),
+                        Modifier.padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
                             stringResource(pod.titleRes),
-                            color = Color.White,
+                            color = modalInk,
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(bottom = 16.dp),
                         )
                         LazyVerticalGrid(
-                            columns = GridCells.Fixed(4),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            columns = GridCells.Adaptive(68.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
-                            contentPadding = PaddingValues(bottom = 8.dp),
+                            contentPadding = PaddingValues(top = 6.dp, bottom = 8.dp),
                         ) {
                             items(pod.apps, key = { it.key }) { app ->
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier.bouncyClickable(
-                                        { r -> onLaunch(app, r) },
+                                        { r ->
+                                            val side = with(density) { 56.dp.toPx() }
+                                            onLaunch(app, Rect(r.center.x - side / 2, r.top, r.center.x + side / 2, r.top + side))
+                                        },
                                         { r -> onMenu(app, r) },
                                     ),
                                 ) {
                                     AppIconImage(app, 56.dp)
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        app.displayLabel,
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
-                                    )
+                                    if (settings.drawerLabels && com.example.expressivelauncher.data.AppStyles.of(app.key)?.hideLabel != true) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            app.displayLabel,
+                                            color = modalInk,
+                                            fontSize = 12.sp,
+                                            lineHeight = 15.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -482,42 +580,20 @@ fun AppLibraryOverlay(
 @Composable
 private fun LibraryPodCard(
     pod: LibraryPod,
-    index: Int,
+    ink: Color,
+    dark: Boolean,
     onLaunch: (AppInfo, Rect?) -> Unit,
     onMenu: (AppInfo, Rect) -> Unit,
     onExpand: () -> Unit,
 ) {
-    val podShape = RoundedCornerShape(32.dp)
+    val podShape = RoundedCornerShape(28.dp)
     val density = LocalDensity.current
-    // Каждая категория выплывает со своей задержкой: лёгкая волна по сетке, а не одновременный «прыжок»
-    val enter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay((index.coerceAtMost(8) * 36).toLong())
-        enter.animateTo(1f, spring(dampingRatio = 0.80f, stiffness = 380f))
-    }
-    Column(
-        Modifier.graphicsLayer {
-            val v = enter.value
-            alpha = v
-            translationY = (1f - v) * 26.dp.toPx()
-            val scale = 0.92f + 0.08f * v
-            scaleX = scale
-            scaleY = scale
-        },
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        LiquidSurface(
-            shape = podShape,
-            color = Color.White,
-            alpha = 0.20f,
-            frosted = false,
-            shadow = true,
-            blockTouches = false,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1f)
-                .clip(podShape)
-                .clickable { onExpand() },
+    val title = stringResource(pod.titleRes)
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(1f).liquidPress(subtle = true).clip(podShape)
+                .background(Color.White.copy(alpha = if (dark) 0.14f else 0.42f))
+                .clickable(onClickLabel = title, onClick = onExpand),
         ) {
             BoxWithConstraints(Modifier.fillMaxSize().padding(14.dp)) {
                 val gap = 10.dp
@@ -533,7 +609,7 @@ private fun LibraryPodCard(
                                 if (showMiniCluster && idx == 3) {
                                     // Правый нижний угол: мини-сетка 2×2 из 4 значков (тап раскрывает всю категорию)
                                     MiniClusterSlot(
-                                        apps = pod.apps.drop(3).take(4),
+                                        apps = pod.apps.subList(3, minOf(7, pod.apps.size)),
                                         side = slotSide,
                                         onClick = onExpand,
                                     )
@@ -543,6 +619,7 @@ private fun LibraryPodCard(
                                     Box(
                                         Modifier
                                             .size(slotSide)
+                                            .semantics { contentDescription = app.displayLabel }
                                             .bouncyClickable(
                                                 { r ->
                                                     onLaunch(
@@ -567,10 +644,10 @@ private fun LibraryPodCard(
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            stringResource(pod.titleRes),
-            color = Color.White,
+            title,
+            color = ink,
             style = MaterialTheme.typography.labelMedium.copy(
-                shadow = androidx.compose.ui.graphics.Shadow(
+                shadow = if (!dark) null else androidx.compose.ui.graphics.Shadow(
                     color = Color.Black.copy(alpha = 0.45f),
                     offset = androidx.compose.ui.geometry.Offset(0f, 1.5f),
                     blurRadius = 4f,
@@ -611,13 +688,11 @@ private fun MiniClusterSlot(apps: List<AppInfo>, side: androidx.compose.ui.unit.
 }
 
 private fun buildLibraryPods(
-    pm: android.content.pm.PackageManager,
     apps: List<AppInfo>,
     recentKeys: List<String>,
 ): List<LibraryPod> {
     if (apps.isEmpty()) return emptyList()
-    val byKey = apps.associateBy { it.key }
-    val suggestions = (recentKeys.mapNotNull(byKey::get) + apps).distinctBy { it.key }.take(4)
+    val suggestions = RecentApps.suggestions(apps, recentKeys, 4)
     val recentAdded = apps.sortedByDescending { it.installTime }.take(8)
 
     val social = ArrayList<AppInfo>()
@@ -629,7 +704,7 @@ private fun buildLibraryPods(
 
     for (app in apps) {
         val pkg = app.packageName.lowercase()
-        val cat = runCatching { pm.getApplicationInfo(app.packageName, 0).category }.getOrDefault(ApplicationInfo.CATEGORY_UNDEFINED)
+        val cat = app.category
         when {
             cat == ApplicationInfo.CATEGORY_GAME || "game" in pkg -> games += app
             cat == ApplicationInfo.CATEGORY_SOCIAL ||

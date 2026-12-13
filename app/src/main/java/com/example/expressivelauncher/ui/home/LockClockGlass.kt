@@ -25,6 +25,10 @@ internal class LockClockGlass(private val wallpaper: Bitmap) {
     }
     private var wallpaperWidth = 0
     private var wallpaperHeight = 0
+    private var lastOrigin = Offset.Unspecified
+    private var lastX = Offset.Unspecified
+    private var lastY = Offset.Unspecified
+    private var lastTilt = Offset.Unspecified
     private val shader = RuntimeShader(CLOCK_GLASS_AGSL)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = this@LockClockGlass.shader }
 
@@ -43,7 +47,7 @@ internal class LockClockGlass(private val wallpaper: Bitmap) {
     private var lastShadowDp = -1f
     private var shadowOffsetY = 0f
 
-    fun updateGeometry(path: Path, tint: Color, useAccentTint: Boolean, dp: Float) {
+    fun updateGeometry(path: Path, dp: Float) {
         val bounds = RectF()
         path.computeBounds(bounds, true)
         if (bounds.isEmpty) return
@@ -105,12 +109,21 @@ internal class LockClockGlass(private val wallpaper: Bitmap) {
         }
 
         shader.setFloatUniform("stepPx", maxOf(1.35f / scale, 1.35f * dp))
-        shader.setFloatUniform("refraction", 34f * dp)
+        shader.setFloatUniform("refraction", 18f * dp)
         shader.setFloatUniform("dp", dp)
         shader.setFloatUniform("boxCenter", glyphCenterX, glyphCenterY)
         shader.setFloatUniform("boxSize", glyphW, glyphH)
         shader.setFloatUniform("boxTop", glyphTop)
-        shader.setFloatUniform("tint", tint.red, tint.green, tint.blue, if (useAccentTint) 1f else 0f)
+    }
+
+    private var lastTint = Color.Unspecified
+    private var lastOpacity = -1f
+
+    fun setTint(tint: Color, opacity: Float) {
+        if (lastTint == tint && lastOpacity == opacity) return
+        lastTint = tint
+        lastOpacity = opacity
+        shader.setFloatUniform("tint", tint.red, tint.green, tint.blue, opacity.coerceIn(0f, 1f))
     }
 
     fun draw(
@@ -142,14 +155,24 @@ internal class LockClockGlass(private val wallpaper: Bitmap) {
             wallpaperShader.setLocalMatrix(photoMatrix)
             shader.setInputShader("photo", wallpaperShader)
         }
-        val lx = -0.58f + tilt.x * 0.32f
-        val ly = -0.81f + tilt.y * 0.32f
-        val lLen = hypot(lx, ly).coerceAtLeast(0.001f)
-        shader.setFloatUniform("light", lx / lLen, ly / lLen)
-        shader.setFloatUniform("tiltShift", tilt.x, tilt.y)
-        shader.setFloatUniform("origin", origin.x, origin.y)
-        shader.setFloatUniform("basisX", x.x, x.y)
-        shader.setFloatUniform("basisY", y.x, y.y)
+        if (tilt != lastTilt) {
+            lastTilt = tilt
+            val lx = -0.58f + tilt.x * 0.32f
+            val ly = -0.81f + tilt.y * 0.32f
+            val length = hypot(lx, ly).coerceAtLeast(0.001f)
+            shader.setFloatUniform("light", lx / length, ly / length)
+            shader.setFloatUniform("tiltShift", tilt.x, tilt.y)
+        }
+        if (origin != lastOrigin) {
+            lastOrigin = origin
+            shader.setFloatUniform("origin", origin.x, origin.y)
+        }
+        if (x != lastX || y != lastY) {
+            lastX = x
+            lastY = y
+            shader.setFloatUniform("basisX", x.x, x.y)
+            shader.setFloatUniform("basisY", y.x, y.y)
+        }
 
         canvas.save()
         canvas.translate(0f, shadowOffsetY)
@@ -210,10 +233,20 @@ half4 main(float2 p) {
     float wallSlope = clamp(gLen * 2.6, 0.0, 1.0);
     float bendPx = bendAmt * refraction + wallSlope * (6.5 * dp);
     float2 bend = (basisX * nDir.x + basisY * nDir.y) * bendPx;
-    float rCh = float(photo.eval(baseUv + bend * 1.44).r);
+    float rCh = float(photo.eval(baseUv + bend * 1.08).r);
     float gCh = float(photo.eval(baseUv + bend).g);
-    float bCh = float(photo.eval(baseUv + bend * 0.56).b);
-    float3 glassBg = boostSat(float3(rCh, gCh, bCh), 1.42);
+    float bCh = float(photo.eval(baseUv + bend * 0.92).b);
+    // Diffuse the interior of the lens only. Keep the bevel crisp and the wallpaper outside untouched.
+    float2 uv = baseUv + bend;
+    float2 u = basisX * (dp * 3.2);
+    float2 v = basisY * (dp * 3.2);
+    float3 crystal = float3(rCh, gCh, bCh);
+    float3 diffuse = crystal * 4.0;
+    diffuse += 2.0 * float3(photo.eval(uv + u).rgb + photo.eval(uv - u).rgb);
+    diffuse += 2.0 * float3(photo.eval(uv + v).rgb + photo.eval(uv - v).rgb);
+    diffuse += float3(photo.eval(uv + u + v).rgb + photo.eval(uv - u - v).rgb);
+    diffuse += float3(photo.eval(uv + u - v).rgb + photo.eval(uv - u + v).rgb);
+    float3 glassBg = boostSat(mix(crystal, diffuse / 16.0, 0.96 - 0.60 * bendAmt), 1.08);
 
     float bgLum = dot(glassBg, float3(0.2126, 0.7152, 0.0722));
     float lightBg = smoothstep(0.55, 0.90, bgLum);
@@ -228,15 +261,8 @@ half4 main(float2 p) {
     float bevelDepth = bendAmt * (0.28 + 0.58 * backLit);
     float3 color = mix(glassBg, crystalCool, bevelDepth * (0.34 + 0.44 * lightBg));
 
-    // Luminous crystal glass body veil (transparent & vibrant, or tinted with user accent).
-    float useAccent = tint.a;
-    if (useAccent > 0.5) {
-        float3 accentGlass = boostSat(mix(color, tint.rgb, 0.44), 1.20);
-        color = mix(color, accentGlass, mix(0.64, 0.54, lightBg));
-    } else {
-        float veilAlpha = mix(0.26, 0.08, lightBg);
-        color = mix(color, float3(0.96, 0.99, 1.0), veilAlpha);
-    }
+    // Tint is independent of reflections and refraction, even with a fully clear lens.
+    color = mix(color, tint.rgb, tint.a);
 
     // Glossy sky reflection across the upper portion of each glyph.
     float topFrac = clamp(1.0 - (p.y - boxTop) / max(boxSize.y, 1.0), 0.0, 1.0);
@@ -252,7 +278,7 @@ half4 main(float2 p) {
     float innerBand = smoothstep(0.56, 0.67, coverage) * (1.0 - smoothstep(0.67, 0.82, coverage));
     color = mix(color, crystalCool * 0.84, innerBand * lightBg * 0.30);
 
-    float3 specColor = useAccent > 0.5 ? mix(float3(1.0), tint.rgb, 0.22) : float3(1.0);
+    float3 specColor = mix(float3(1.0), tint.rgb, tint.a * 0.22);
     color = clamp(color + specColor * glow, 0.0, 1.0);
 
     return half4(half3(color), 1.0);

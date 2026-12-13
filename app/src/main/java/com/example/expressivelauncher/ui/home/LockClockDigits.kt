@@ -12,7 +12,7 @@ private const val SEPARATOR_WIDTH = 13f
 
 private fun clockGlyphs(time: String): String = time.filter { it.isDigit() || it == ':' }
 
-private fun widthFraction(widthSetting: Float): Float = 0.4f + widthSetting * 0.48f
+private fun widthFraction(widthSetting: Float): Float = if (widthSetting < 1f) 0.4f + widthSetting * 0.55f else 0.95f + (widthSetting - 1f) * 0.22f
 
 private fun clockTracking(widthSetting: Float, thickness: Float): Float =
     6.2f + (widthSetting - 1f) * 5f + (thickness - 1f).coerceAtLeast(0f) * 4.5f
@@ -43,7 +43,8 @@ internal fun tallClockPath(
     val tracking = clockTracking(widthSetting, thick)
     val groupWidth = clockGroupWidth(glyphs, tracking)
     val scaleY = height / DIGIT_HEIGHT
-    val scaleX = minOf(width * widthFraction(widthSetting) / groupWidth, scaleY * 2.45f)
+    val widthRatio = if (glyphs.length == 4) 0.83f else 1f
+    val scaleX = minOf(width * widthRatio * widthFraction(widthSetting) / groupWidth, scaleY * 2.45f)
     val strokeScale = minOf(scaleX, scaleY * 1.42f)
     val strokeWidthPx = (8.4f * thick * strokeScale).coerceAtMost(13.6f * scaleX)
     val hw = strokeWidthPx * 0.5f
@@ -54,7 +55,7 @@ internal fun tallClockPath(
     val left = (width - groupWidth * scaleX) / 2f
 
     // Оптические радиусы скругления замкнутых овалов (0, 6, 8, 9)
-    val cornerRx = 3.2f + 8.6f * rNorm
+    val cornerRx = (3.2f + 11f * rNorm).coerceAtMost(11.5f)
     val aspect = (scaleX / scaleY).coerceIn(0.45f, 2.8f)
     val zeroRy = (cornerRx * aspect).coerceIn(5f, 34f)
     val bowlRy = (cornerRx * aspect * 0.92f).coerceIn(5f, 26f)
@@ -62,11 +63,11 @@ internal fun tallClockPath(
     val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = strokeWidthPx
-        strokeCap = if (rNorm >= 0.45f) Paint.Cap.ROUND else Paint.Cap.BUTT
+        strokeCap = if (rNorm >= 0.95f) Paint.Cap.ROUND else Paint.Cap.SQUARE
         strokeJoin = Paint.Join.ROUND
     }
-    val endCornerRadius = if (rNorm < 0.45f && rNorm > 0.02f) {
-        (hw * (0.25f + 0.65f * (rNorm / 0.45f))).coerceAtLeast(1f)
+    val endCornerRadius = if (rNorm < 0.95f && rNorm > 0.02f) {
+        (hw * rNorm * rNorm * rNorm * 0.65f).coerceAtLeast(1f)
     } else 0f
     val smoothPaint = if (endCornerRadius > 0.5f) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -102,16 +103,16 @@ internal fun tallClockPath(
         val digit = glyph.digitToIntOrNull()
         if (digit == null) {
             val center = left + (x + SEPARATOR_WIDTH / 2f) * scaleX
-            val dotR = (4.7f * (0.75f + 0.25f * thick) * strokeScale).coerceAtMost(7.2f * scaleX)
-            val dotCorner = dotR * (0.30f + 0.70f * rNorm)
+            val dotR = (5.4f * (0.75f + 0.25f * thick) * strokeScale).coerceAtMost(7.2f * scaleX)
+            val dotCorner = dotR * (0.6f + rNorm).coerceAtMost(1f)
             result.addRoundRect(
-                center - dotR, 44f * scaleY - dotR,
-                center + dotR, 44f * scaleY + dotR,
+                center - dotR, 40f * scaleY - dotR,
+                center + dotR, 40f * scaleY + dotR,
                 dotCorner, dotCorner, Path.Direction.CW,
             )
             result.addRoundRect(
-                center - dotR, 88f * scaleY - dotR,
-                center + dotR, 88f * scaleY + dotR,
+                center - dotR, 92f * scaleY - dotR,
+                center + dotR, 92f * scaleY + dotR,
                 dotCorner, dotCorner, Path.Direction.CW,
             )
             x += SEPARATOR_WIDTH + tracking
@@ -126,8 +127,8 @@ internal fun tallClockPath(
                 val maxRx = (pr - pl) * 0.5f
                 val maxRy = (pb - pt) * 0.5f
                 val extra = hw * (0.35f + 0.65f * rNorm)
-                val prx = (rx * scaleX + extra).coerceIn(2f, maxRx)
-                val pry = (ry * scaleY + extra).coerceIn(2f, maxRy)
+                val prx = (rx * scaleX + extra).coerceAtMost(maxRx)
+                val pry = (ry * scaleY + extra).coerceAtMost(maxRy)
                 return Path().apply { addRoundRect(pl, pt, pr, pb, prx, pry, Path.Direction.CW) }
             }
 
@@ -139,8 +140,8 @@ internal fun tallClockPath(
                 if (ir <= il + 1.5f || ib <= it + 1.5f) return null
                 val maxRx = (ir - il) * 0.5f
                 val maxRy = (ib - it) * 0.5f
-                val irx = ((rx * scaleX - hw * 0.55f).coerceAtLeast(1.5f) * (0.35f + 0.65f * rNorm)).coerceIn(1f, maxRx)
-                val iry = ((ry * scaleY - hw * 0.55f).coerceAtLeast(1.5f) * (0.35f + 0.65f * rNorm)).coerceIn(1f, maxRy)
+                val irx = ((rx * scaleX - hw * 0.55f).coerceAtLeast(1.5f) * (0.35f + 0.65f * rNorm)).coerceAtMost(maxRx)
+                val iry = ((ry * scaleY - hw * 0.55f).coerceAtLeast(1.5f) * (0.35f + 0.65f * rNorm)).coerceAtMost(maxRy)
                 return Path().apply { addRoundRect(il, it, ir, ib, irx, iry, dir) }
             }
 
@@ -167,7 +168,7 @@ internal fun tallClockPath(
                 }
                 1 -> {
                     // Современная стройная «1» в стиле SF Pro / SF Rounded: наклонный верхний клюв, без громоздкой «подошвы»
-                    val flagDrop = (17f * aspect).coerceIn(11f, 27f)
+                    val flagDrop = (13f * aspect).coerceIn(5f, 22f)
                     val skel = Path().apply {
                         moveTo(7.5f, 5f + flagDrop)
                         lineTo(20f, 5f)
@@ -186,11 +187,12 @@ internal fun tallClockPath(
                     body
                 }
                 6, 9 -> {
-                    val archDrop = (14f + 10f * rNorm).coerceAtMost(24f)
+                    val archDrop = (10.5f * aspect).coerceIn(5f, 18f)
                     val tailSkel = Path().apply {
-                        moveTo(26.5f, 5f + archDrop)
-                        cubicTo(25.5f, 6f, 21.5f, 5f, 16.5f, 5f)
-                        cubicTo(9.0f, 5f, 5f, 18f, 5f, 44f)
+                        moveTo(27f, 27f)
+                        lineTo(27f, 5f + archDrop)
+                        cubicTo(27f, 5f + archDrop * 0.45f, 22.5f, 5f, 16.5f, 5f)
+                        cubicTo(10f, 5f, 5f, 5f + archDrop * 0.45f, 5f, 5f + archDrop)
                         lineTo(5f, 92f)
                     }.apply { transform(m) }
                     val tailOut = strokeOpen(tailSkel)
@@ -210,7 +212,7 @@ internal fun tallClockPath(
                     body
                 }
                 else -> {
-                    val skeleton = buildSculptedDigit(digit, rNorm).apply { transform(m) }
+                    val skeleton = buildSculptedDigit(digit, aspect).apply { transform(m) }
                     strokeOpen(skeleton)
                 }
             }
@@ -225,29 +227,33 @@ internal fun tallClockPath(
 /**
  * Скульптурные кубические кривые Безье для открытых цифр 2, 3, 4, 5, 7 (в стиле SF Pro / SF Rounded).
  */
-private fun buildSculptedDigit(digit: Int, rNorm: Float): Path = Path().apply {
+private fun buildSculptedDigit(digit: Int, aspect: Float): Path = Path().apply {
     when (digit) {
         2 -> {
             // Плавная верхняя дуга и элегантная S-кривая к основанию
-            val startY = 26f + 6f * rNorm
-            moveTo(5.5f, startY)
-            cubicTo(5.5f, 11f, 10.5f, 5f, 16.8f, 5f)
-            cubicTo(23.5f, 5f, 27.8f, 13f, 27.8f, 32f)
-            cubicTo(27.8f, 55f, 18.5f, 75f, 5.5f, 117f)
+            val radius = (11f * aspect).coerceIn(5f, 18f)
+            moveTo(5.5f, 30f)
+            lineTo(5.5f, 5f + radius)
+            cubicTo(5.5f, 5f + radius * 0.45f, 10.5f, 5f, 16.8f, 5f)
+            cubicTo(23.5f, 5f, 27.8f, 5f + radius * 0.45f, 27.8f, 5f + radius)
+            lineTo(27.8f, 31f)
+            cubicTo(27.8f, 57f, 5.5f, 90f, 5.5f, 116f)
             lineTo(5.5f, 127f)
             lineTo(28.2f, 127f)
         }
         3 -> {
-            // Верхний овал чуть компактнее нижнего, плавная оптическая талия на y=62
-            val startY = 22f + 6f * rNorm
-            val endY = 127f - (22f + 6f * rNorm)
-            moveTo(6.2f, startY)
-            cubicTo(6.8f, 10f, 11.2f, 5f, 16.5f, 5f)
-            cubicTo(22.8f, 5f, 26.8f, 14f, 26.8f, 32f)
-            cubicTo(26.8f, 50f, 22.5f, 62f, 14.5f, 62f)
-            cubicTo(23.5f, 62f, 28.0f, 74f, 28.0f, 94f)
-            cubicTo(28.0f, 115f, 23.0f, 127f, 16.2f, 127f)
-            cubicTo(10.5f, 127f, 6.2f, 120f, 5.5f, endY)
+            val radius = (11f * aspect).coerceIn(5f, 18f)
+            moveTo(6f, 27f)
+            lineTo(6f, 5f + radius)
+            cubicTo(6f, 5f + radius * 0.45f, 10.5f, 5f, 16.5f, 5f)
+            cubicTo(22.5f, 5f, 27f, 5f + radius * 0.45f, 27f, 5f + radius)
+            lineTo(27f, 62f - radius)
+            cubicTo(27f, 62f - radius * 0.4f, 22f, 62f, 15f, 62f)
+            cubicTo(22f, 62f, 28f, 62f + radius * 0.4f, 28f, 62f + radius)
+            lineTo(28f, 127f - radius)
+            cubicTo(28f, 127f - radius * 0.45f, 23f, 127f, 16.5f, 127f)
+            cubicTo(10f, 127f, 5f, 127f - radius * 0.45f, 5f, 127f - radius)
+            lineTo(5f, 101f)
         }
         4 -> {
             // Чистая открытая «4» со сбалансированным треугольником
@@ -258,15 +264,16 @@ private fun buildSculptedDigit(digit: Int, rNorm: Float): Path = Path().apply {
             lineTo(28.5f, 86f)
         }
         5 -> {
-            // Прямой верх и плавный округлый нижний живот
-            val endY = 127f - (20f + 6f * rNorm)
-            moveTo(26.5f, 5f)
-            lineTo(7.2f, 5f)
-            lineTo(6.5f, 57f)
-            cubicTo(9.2f, 51f, 13.5f, 48f, 17.5f, 48f)
-            cubicTo(23.8f, 48f, 28.0f, 62f, 28.0f, 88f)
-            cubicTo(28.0f, 114f, 23.2f, 127f, 16.2f, 127f)
-            cubicTo(10.5f, 127f, 6.2f, 120f, 5.5f, endY)
+            val radius = (11f * aspect).coerceIn(5f, 18f)
+            moveTo(27f, 5f)
+            lineTo(7f, 5f)
+            lineTo(6f, 59f)
+            cubicTo(8f, 53f, 12f, 52f, 17f, 52f)
+            cubicTo(23.5f, 52f, 28f, 52f + radius * 0.45f, 28f, 52f + radius)
+            lineTo(28f, 127f - radius)
+            cubicTo(28f, 127f - radius * 0.45f, 23f, 127f, 16.5f, 127f)
+            cubicTo(10f, 127f, 5f, 127f - radius * 0.45f, 5f, 127f - radius)
+            lineTo(5f, 105f)
         }
         7 -> {
             // Уверенная верхняя перекладина и лёгкий изящный изгиб диагонали

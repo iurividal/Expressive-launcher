@@ -63,6 +63,10 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.ui.geometry.Rect
+import com.example.expressivelauncher.data.LOCK_CLOCK_DEFAULT_MAX_HEIGHT
+import com.example.expressivelauncher.data.LOCK_CLOCK_GLASS_MAX_HEIGHT
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -75,6 +79,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
@@ -82,6 +88,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -104,7 +111,7 @@ import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -144,6 +151,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -192,6 +202,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
@@ -214,6 +225,7 @@ import com.example.expressivelauncher.ui.components.BuiltinWallpaper
 import com.example.expressivelauncher.ui.components.CustomWallpaper
 import com.example.expressivelauncher.ui.components.HapticGroup
 import com.example.expressivelauncher.ui.components.HapticKind
+import com.example.expressivelauncher.ui.components.BoxBlur
 import com.example.expressivelauncher.ui.components.LauncherToast
 import com.example.expressivelauncher.ui.components.LiquidSurface
 import com.example.expressivelauncher.ui.components.LocalBackdrop
@@ -249,11 +261,41 @@ private val notifAppCache = LruCache<String, Pair<String, ImageBitmap?>>(64)
  */
 private data class LockWallSample(
     val sharp: Bitmap,
-    val blurred: Bitmap,
-    val blurredImage: ImageBitmap,
+    val blurred: Bitmap?,
+    val blurredImage: ImageBitmap?,
     val isLight: Boolean,
     val topIsLight: Boolean,
+    val widgetsOnLight: Boolean,
 )
+
+// Only retain the last prepared wallpaper. A new photo, crop source or blur invalidates it.
+private class PreparedLockWallpaper(source: Bitmap, val blur: Float, val sample: LockWallSample) {
+    private val sourceRef = java.lang.ref.WeakReference(source)
+    private val generation = source.generationId
+
+    fun matches(bitmap: Bitmap, strength: Float) =
+        sourceRef.get() === bitmap && generation == bitmap.generationId && blur == strength
+}
+
+private var lastLockWallpaper: PreparedLockWallpaper? = null
+
+@Composable
+private fun rememberLockSample(image: ImageBitmap?, strength: Float): LockWallSample? {
+    val bitmap = image?.asAndroidBitmap() ?: return null
+    return androidx.compose.runtime.key(bitmap, strength) {
+        val cached = lastLockWallpaper?.takeIf { it.matches(bitmap, strength) }?.sample
+        val sample by produceState(cached) {
+            if (value != null) return@produceState
+            val prepared = withContext(Dispatchers.Default) { prepareSharpLockWall(bitmap, strength) }
+                ?: return@produceState
+            if (prepared.sharp.allocationByteCount <= 6 * 1024 * 1024) {
+                lastLockWallpaper = PreparedLockWallpaper(bitmap, strength, prepared)
+            }
+            value = prepared
+        }
+        sample
+    }
+}
 
 private val LocalLockBlurredWall = androidx.compose.runtime.compositionLocalOf<Bitmap?> { null }
 
@@ -264,51 +306,10 @@ private fun blurLockBitmap(src: Bitmap, strength: Float): Bitmap {
     val w = (src.width * scale).roundToInt().coerceAtLeast(32)
     val h = (src.height * scale).roundToInt().coerceAtLeast(32)
     val raw = Bitmap.createScaledBitmap(src, w, h, true)
-    val bmp = if (raw.config == Bitmap.Config.ARGB_8888 && raw.isMutable) raw
+    val bmp = if (raw !== src && raw.config == Bitmap.Config.ARGB_8888 && raw.isMutable) raw
     else raw.copy(Bitmap.Config.ARGB_8888, true)
     val r = (10f * strength).roundToInt().coerceIn(2, 26)
-    val px = IntArray(w * h)
-    bmp.getPixels(px, 0, w, 0, 0, w, h)
-    val tmp = IntArray(w * h)
-    val div = 2 * r + 1
-    repeat(3) {
-        // Горизонтальный проход
-        for (y in 0 until h) {
-            val row = y * w
-            var sa = 0; var sr = 0; var sg = 0; var sb = 0
-            for (i in -r..r) {
-                val c = px[row + i.coerceIn(0, w - 1)]
-                sa += c ushr 24; sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF
-            }
-            for (x in 0 until w) {
-                tmp[row + x] = ((sa / div) shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val add = px[row + (x + r + 1).coerceIn(0, w - 1)]
-                val sub = px[row + (x - r).coerceIn(0, w - 1)]
-                sa += (add ushr 24) - (sub ushr 24)
-                sr += ((add shr 16) and 0xFF) - ((sub shr 16) and 0xFF)
-                sg += ((add shr 8) and 0xFF) - ((sub shr 8) and 0xFF)
-                sb += (add and 0xFF) - (sub and 0xFF)
-            }
-        }
-        // Вертикальный проход
-        for (x in 0 until w) {
-            var sa = 0; var sr = 0; var sg = 0; var sb = 0
-            for (i in -r..r) {
-                val c = tmp[i.coerceIn(0, h - 1) * w + x]
-                sa += c ushr 24; sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF
-            }
-            for (y in 0 until h) {
-                px[y * w + x] = ((sa / div) shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val add = tmp[(y + r + 1).coerceIn(0, h - 1) * w + x]
-                val sub = tmp[(y - r).coerceIn(0, h - 1) * w + x]
-                sa += (add ushr 24) - (sub ushr 24)
-                sr += ((add shr 16) and 0xFF) - ((sub shr 16) and 0xFF)
-                sg += ((add shr 8) and 0xFF) - ((sub shr 8) and 0xFF)
-                sb += (add and 0xFF) - (sub and 0xFF)
-            }
-        }
-    }
-    bmp.setPixels(px, 0, w, 0, 0, w, h)
+    BoxBlur.blur(bmp, r)
     return bmp
 }
 
@@ -320,14 +321,13 @@ private fun blurLockBitmap(src: Bitmap, strength: Float): Bitmap {
 @Composable
 private fun Modifier.m3LockSurface(
     shape: androidx.compose.ui.graphics.Shape,
-    containerColor: Color,
-    blurAlpha: Float = 0.84f,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    blurAlpha: Float = 0.72f,
 ): Modifier {
-    val settings = LocalSettings.current
     val fx = LocalFx.current
     val theme = LocalThemeSpec.current
     val blurredWall = LocalLockBlurredWall.current
-    val useBlur = !theme.lite && settings.blurBackground && fx.blur && settings.blurStrength > 0f && blurredWall != null
+    val useBlur = theme.accentChrome && !fx.lite && blurredWall != null
     val windowSize = LocalWindowInfo.current.containerSize
     val pos = remember { mutableStateOf(Offset.Zero) }
     if (!useBlur) {
@@ -399,10 +399,11 @@ private fun prepareSharpLockWall(src: Bitmap, blurStrength: Float): LockWallSamp
         }
         return if (cnt > 0) sum / cnt else 0f
     }
-    val topLight = avgLum((h * 0.08f).toInt(), (h * 0.44f).toInt()) > 0.64f
+    val topLight = avgLum((h * 0.08f).toInt(), (h * 0.44f).toInt()) > 0.60f
+    val widgetsOnLight = avgLum((h * 0.47f).toInt(), (h * 0.69f).toInt()) > 0.56f
     val bottomLight = avgLum((h * 0.45f).toInt(), h) > 0.66f
-    val blurred = blurLockBitmap(scaled, blurStrength)
-    LockWallSample(scaled, blurred, blurred.asImageBitmap(), isLight = bottomLight, topIsLight = topLight)
+    val blurred = if (blurStrength > 0f) blurLockBitmap(scaled, blurStrength) else null
+    LockWallSample(scaled, blurred, blurred?.asImageBitmap(), isLight = bottomLight, topIsLight = topLight, widgetsOnLight = widgetsOnLight)
 }.getOrNull()
 
 /**
@@ -461,8 +462,10 @@ half4 main(float2 fc) {
         // Мягкое преломление обоев через края карточки.
         float2 base = cardOrigin + fc;
         float2 off = n * (bendAmt * bendPx);
-        rgb = wall.eval(base + off).rgb;
-        rgb = mix(rgb, half3(tint.rgb), half(tint.a));
+        half3 center = wall.eval(base + off).rgb;
+        half3 sideA = wall.eval(base + off + float2(2.0 * dp, 0.0)).rgb;
+        half3 sideB = wall.eval(base + off - float2(2.0 * dp, 0.0)).rgb;
+        rgb = mix(center * 0.50 + (sideA + sideB) * 0.25, half3(tint.rgb), half(tint.a));
     } else {
         rgb = half3(tint.rgb);
     }
@@ -470,7 +473,7 @@ half4 main(float2 fc) {
     float rim = clamp(1.0 + d / (1.6 * dp), 0.0, 1.0);
     float corner = pow(max(facing, 0.0), 4.5) + 0.68 * pow(max(-facing, 0.0), 4.5);
     float topSheen = clamp(0.5 - p.y / max(size.y, 1.0), 0.0, 1.0);
-    float glow = rim * (0.06 + 0.30 * corner) + bendAmt * 0.08 * pow(max(facing, 0.0), 2.5) +
+    float glow = rim * (0.09 + 0.43 * corner) + bendAmt * 0.13 * pow(max(facing, 0.0), 2.5) +
         bendAmt * 0.04 * pow(max(-facing, 0.0), 2.5) + 0.02 * topSheen * topSheen;
 
     rgb = clamp(rgb + half3(glow), 0.0, 1.0);
@@ -479,9 +482,6 @@ half4 main(float2 fc) {
     return half4(rgb * half(outA), half(outA));
 }
 """
-
-private const val TALL_CLOCK_MIN_HEIGHT = 86f
-private const val TALL_CLOCK_HEIGHT_PER_UNIT = 98f
 
 /**
  * Определяет 24-часовой формат с учётом системной настройки TIME_12_24 и системной локали
@@ -519,12 +519,14 @@ private fun computeLockClockHeightDp(
 ): Float {
     val isPixelFace = options.face.usesPixelGlyphs
     val twoLine = (options.face == LockClockFace.STACKED || isPixelFace) && maxHeightDp >= 240f
-    val hScale = options.height.coerceIn(0.70f, 3.20f)
+    val tall = options.face == LockClockFace.LIQUID
+    val heightLimit = if (tall) LOCK_CLOCK_GLASS_MAX_HEIGHT else LOCK_CLOCK_DEFAULT_MAX_HEIGHT
+    val hScale = options.height.coerceIn(0.70f, heightLimit)
     val maxAllowedH = when {
         isPixelFace && options.face == LockClockFace.SERIF -> maxHeightDp * (if (compact) 0.48f else 0.47f)
         isPixelFace && options.face == LockClockFace.BOLD -> maxHeightDp * (if (compact) 0.38f else 0.36f)
         isPixelFace -> maxHeightDp * (if (compact) 0.42f else 0.40f)
-        options.face == LockClockFace.LIQUID -> maxHeightDp * (if (compact) 0.38f else 0.62f)
+        options.face == LockClockFace.LIQUID -> maxHeightDp * (if (compact) 0.38f else 0.69f)
         else -> maxHeightDp * (if (compact) 0.38f else 0.49f)
     }
     val requestedHeight = when {
@@ -535,8 +537,7 @@ private fun computeLockClockHeightDp(
         isPixelFace ->
             minOf(maxWidthDp * 0.50f, if (compact) 90f else 164f) * hScale.coerceAtMost(1.55f) * 1.92f
         twoLine -> minOf(maxWidthDp * 0.40f, if (compact) 76f else 128f) * hScale.coerceAtMost(1.55f) * 1.82f
-        options.face == LockClockFace.LIQUID -> if (compact) 74f * hScale
-        else TALL_CLOCK_MIN_HEIGHT + (hScale - 0.70f) * TALL_CLOCK_HEIGHT_PER_UNIT
+        tall -> LockClockSize(maxWidthDp, maxHeightDp).heightFor(hScale)
         else -> ((if (compact) 74f else 118f) * hScale).coerceAtLeast(64f)
     }
     return minOf(requestedHeight, maxAllowedH)
@@ -619,11 +620,22 @@ internal fun LauncherLockScreen(
     LaunchedEffect(CustomWallpaper.version, screen) {
         if (CustomWallpaper.hasFile(context)) CustomWallpaper.load(context, screen)
     }
-    val fallbackWall by produceState<ImageBitmap?>(null, fallbackPreset) {
+    val activeWall = LockWallpaper.image ?: CustomWallpaper.image ?: produceState<ImageBitmap?>(null, fallbackPreset) {
         value = withContext(Dispatchers.Default) { fallbackPreset.render(540, 1200).asImageBitmap() }
-    }
-    val activeWall = LockWallpaper.image ?: CustomWallpaper.image ?: fallbackWall
+    }.value
 
+    var lightTop by remember { mutableStateOf(false) }
+    var lightBottom by remember { mutableStateOf(false) }
+    val lightSurface = colors.surface.luminance() >= 0.5f
+    LaunchedEffect(stage, lightTop, lightBottom, lightSurface, onUnlock != null) {
+        if (onUnlock == null) return@LaunchedEffect
+        val window = context.findActivity()?.window ?: return@LaunchedEffect
+        val collectionsOpen = stage == LockStage.COLLECTIONS
+        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = if (collectionsOpen) lightSurface else lightTop
+            isAppearanceLightNavigationBars = if (collectionsOpen) lightSurface else lightBottom
+        }
+    }
     val motion = MaterialTheme.motionScheme
     AnimatedContent(
         targetState = stage,
@@ -642,6 +654,10 @@ internal fun LauncherLockScreen(
     ) { currentStage ->
         when (currentStage) {
             LockStage.VIEW -> LockScreenViewStage(
+                onWallLight = { top, bottom ->
+                    lightTop = top
+                    lightBottom = bottom
+                },
                 options = options,
                 wallImage = activeWall,
                 notifications = notifications,
@@ -727,7 +743,11 @@ internal fun LauncherLockScreen(
                 onPlus = {
                     editingCollectionId = null
                     draftOptions = options.copy(
-                        face = if (theme.accentChrome) LockClockFace.EXPRESSIVE else options.face,
+                        face = when {
+                            theme.accentChrome -> LockClockFace.EXPRESSIVE
+                            theme.glass -> LockClockFace.LIQUID
+                            else -> options.face
+                        },
                     )
                     draftWallOverride = null
                     val usedPresets = collections.mapNotNull { it.presetName }.toSet()
@@ -839,6 +859,7 @@ internal fun LauncherLockScreen(
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun LockScreenViewStage(
+    onWallLight: (Boolean, Boolean) -> Unit,
     options: LockScreenOptions,
     wallImage: ImageBitmap?,
     notifications: List<LockNotificationItem>,
@@ -866,48 +887,21 @@ private fun LockScreenViewStage(
     val dateFormat = remember {
         SimpleDateFormat(DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEE d MMM"), Locale.getDefault())
     }
-    val alarmFormat = remember(sys24) {
-        SimpleDateFormat(DateFormat.getBestDateTimePattern(Locale.getDefault(), if (sys24) "EEE Hm" else "EEE hm"), Locale.getDefault())
-    }
-    val calDayFormat = remember { SimpleDateFormat("d MMM", Locale.getDefault()) }
     val time = format.format(now)
-    val battery = remember(now, options.battery) {
-        if (options.battery) context.getSystemService(BatteryManager::class.java)
-            .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 0..100 }
-        else null
-    }
-    val alarm = remember(now, options.alarm) {
-        if (options.alarm) context.getSystemService(AlarmManager::class.java).nextAlarmClock?.triggerTime
-        else null
-    }
-    val wifiOn = remember(now, options.network) {
-        if (!options.network) false
-        else runCatching {
-            val cm = context.getSystemService(ConnectivityManager::class.java)
-            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        }.getOrDefault(false)
-    }
-    val weekNum = remember(now, options.weekInfo) {
-        Calendar.getInstance().apply { this.time = now }.get(Calendar.WEEK_OF_YEAR)
-    }
+    val widgetEntries = lockWidgetEntries(now, sys24, options)
+    val hasAnyWidget = widgetEntries.isNotEmpty()
 
     // Чёткая и кремово-размытая копии обоев (сила размытия берётся из настроек «Сила размытия»).
     val settings = LocalSettings.current
     val fx = LocalFx.current
-    val blurKey = (settings.blurStrength * 4f).roundToInt()
-    val wallSample by produceState<LockWallSample?>(null, wallImage, blurKey) {
-        value = withContext(Dispatchers.Default) {
-            val src = wallImage?.asAndroidBitmap() ?: return@withContext null
-            prepareSharpLockWall(src, settings.blurStrength)
-        }
-    }
-    val sharpWall = wallSample?.sharp
+    val blurKey = if (theme.accentChrome && !fx.lite) (settings.blurStrength * 4f).roundToInt().coerceAtLeast(3) else 0
+    val wallSample = rememberLockSample(wallImage, blurKey / 4f)
+    val sharpWall = wallSample?.sharp ?: wallImage?.asAndroidBitmap()
     val blurredWall = wallSample?.blurred
     val blurredWallImg = wallSample?.blurredImage
     val lightNotifWall = wallSample?.isLight ?: LockWallpaper.light
     val topWallLight = wallSample?.topIsLight ?: LockWallpaper.light
+    LaunchedEffect(topWallLight, lightNotifWall) { onWallLight(topWallLight, lightNotifWall) }
 
     var dragY by remember { mutableFloatStateOf(0f) }
     var lockDragging by remember { mutableStateOf(false) }
@@ -990,13 +984,13 @@ private fun LockScreenViewStage(
                 ) else Modifier
             )
             .then(
-                if (onUnlock != null) Modifier.pointerInput(notifications.isNotEmpty(), notifHidden) {
+                if (onUnlock != null) Modifier.pointerInput(notifications.isNotEmpty(), notifHidden, options.unlockStyle) {
                     detectVerticalDragGestures(
                         onDragStart = { lockDragging = true; dragY = 0f },
                         onDragEnd = {
                             lockDragging = false
                             if (dragY < -84.dp.toPx()) {
-                                if (notifHidden && notifications.isNotEmpty()) {
+                                if (options.unlockStyle.hasButton && notifHidden && notifications.isNotEmpty()) {
                                     notifHidden = false
                                     notifExpanded = false
                                 } else {
@@ -1019,6 +1013,9 @@ private fun LockScreenViewStage(
         val containerW = maxWidth.value
         val containerH = maxHeight.value
         val clockWidthDp = (containerW - if (compact) 28f else 36f).coerceAtLeast(0f)
+        val hasUnlock = options.unlockStyle.hasButton
+        val fpOffset = if (compact || !hasUnlock) 0f else options.fingerprintOffsetY.coerceIn(0f, minOf(160f, containerH * 0.18f))
+        val unlockSpace = if (!hasUnlock) 0f else if (compact) 52f else 72f * options.fingerprintSize.coerceIn(0.6f, 1.6f) + fpOffset
 
         Box(
             Modifier
@@ -1045,10 +1042,10 @@ private fun LockScreenViewStage(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.14f),
+                            0f to Color.Black.copy(alpha = if (topWallLight) 0.02f else 0.14f),
                             0.28f to Color.Transparent,
                             0.74f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.22f),
+                            1f to Color.Black.copy(alpha = if (theme.glass) 0.34f else 0.22f),
                         ),
                     ),
             )
@@ -1060,8 +1057,11 @@ private fun LockScreenViewStage(
             LocalLockBlurredWall provides blurredWall,
         ) {
             val swipeAlpha = (1f + dragOffset / 600f).coerceIn(0.45f, 1f)
-            val tiltState = rememberLockTilt(active = onUnlock != null && !compact)
-            Box(
+            val tiltState = rememberLockTilt(
+                active = onUnlock != null && !compact && canLib && !topWallLight &&
+                    (options.face == LockClockFace.LIQUID || options.face == LockClockFace.SOFT),
+            )
+            BoxWithConstraints(
                 Modifier
                     .fillMaxSize()
                     .then(if (onUnlock != null) Modifier.safeDrawingPadding() else Modifier)
@@ -1071,274 +1071,266 @@ private fun LockScreenViewStage(
                     }
                     .padding(horizontal = if (compact) 14.dp else 18.dp, vertical = if (compact) 10.dp else 14.dp),
             ) {
+                // Здесь системные отступы уже вычтены. Оставляем место под заголовок,
+                // две строки уведомления, края стопки и нижние кнопки при любом масштабе часов.
+                val clockLimit = lockClockRoom(
+                    available = maxHeight.value,
+                    unlockSpace = unlockSpace,
+                    fontScale = LocalDensity.current.fontScale,
+                    widgets = widgetEntries.size,
+                    notifications = !notifHidden && notifications.isNotEmpty(),
+                    compact = compact,
+                )
                 Column(Modifier.fillMaxSize()) {
-                    val expressiveOnWall = remember(accent, topWallLight) {
-                        val seed = Hct.fromInt(accent.toArgb())
-                        val c = seed.chroma.coerceAtMost(24.0)
-                        Color(Hct.from(seed.hue, if (topWallLight) c * 0.55 else c * 0.22, if (topWallLight) 16.0 else 95.0).toInt())
-                    }
-                    val headerInk = if (theme.glass) Color.White.copy(alpha = 0.96f) else expressiveOnWall
-                    val headerShadow = if (theme.glass || !topWallLight) {
-                        Shadow(Color.Black.copy(alpha = 0.34f), Offset(0f, 1.5f), 5f)
-                    } else null
-                    val hasAnyWidget = battery != null || alarm != null || options.calendar || options.network || options.weekInfo
-                    val widgetEntries = if (hasAnyWidget) {
-                        buildList {
-                            if (alarm != null) add(Icons.Rounded.Alarm to alarmFormat.format(Date(alarm)))
-                            if (battery != null) add(Icons.Rounded.BatteryFull to stringResource(R.string.lock_percent, battery))
-                            // Не дублируем календарную дату, если дата уже показана в этой же строке At a Glance
-                            if (options.calendar && (!options.date || theme.glass)) {
-                                add(Icons.Rounded.CalendarToday to calDayFormat.format(now))
-                            }
-                            if (options.network) add(
-                                (if (wifiOn) Icons.Rounded.Wifi else Icons.Rounded.WifiOff) to
-                                    stringResource(if (wifiOn) R.string.lock_widget_wifi_on else R.string.lock_widget_offline),
-                            )
-                            if (options.weekInfo) add(Icons.Rounded.CalendarMonth to stringResource(R.string.lock_widget_week_fmt, weekNum))
+                    Column(Modifier.weight(1f).fillMaxWidth()) {
+                        val expressiveOnWall = remember(accent, topWallLight) {
+                            val seed = Hct.fromInt(accent.toArgb())
+                            val c = seed.chroma.coerceAtMost(24.0)
+                            Color(Hct.from(seed.hue, if (topWallLight) c * 0.55 else c * 0.22, if (topWallLight) 16.0 else 95.0).toInt())
                         }
-                    } else emptyList()
-                    val dateText = dateFormat.format(now).replaceFirstChar { it.uppercase() }
-                    val pixelBlockBelow = !theme.glass && options.face == LockClockFace.BOLD
+                        val headerInk = if (theme.glass && !topWallLight) Color.White.copy(alpha = 0.96f) else expressiveOnWall
+                        val headerShadow = if (!topWallLight) {
+                            Shadow(Color.Black.copy(alpha = 0.34f), Offset(0f, 1.5f), 5f)
+                        } else null
+                        val dateText = dateFormat.format(now).replaceFirstChar { it.uppercase() }
+                        val pixelBlockBelow = !theme.glass && options.face == LockClockFace.BOLD
 
-                    @Composable
-                    fun PixelAtAGlanceRow(centered: Boolean, modifier: Modifier = Modifier) {
-                        val textStyle = (if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium).copy(
-                            fontWeight = FontWeight.Medium,
-                            shadow = headerShadow,
-                        )
-                        val iconSz = if (compact) 13.dp else 17.dp
-                        Column(
-                            horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = modifier.fillMaxWidth(),
-                        ) {
-                            if (options.date) {
-                                Text(dateText, color = headerInk, style = textStyle)
-                            }
-                            if (showWidgets && widgetEntries.isNotEmpty()) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(
-                                        if (compact) 8.dp else 12.dp,
-                                        if (centered) Alignment.CenterHorizontally else Alignment.Start,
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.fillMaxWidth().collapseLockWidgets(expandProgress),
-                                ) {
-                                    widgetEntries.forEach { (ic, lbl) ->
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Icon(ic, null, tint = headerInk.copy(alpha = 0.90f), modifier = Modifier.size(iconSz))
-                                            Text(lbl, color = headerInk.copy(alpha = 0.94f), style = textStyle)
+                        @Composable
+                        fun PixelAtAGlanceRow(centered: Boolean, modifier: Modifier = Modifier) {
+                            val textStyle = (if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium).copy(
+                                fontWeight = FontWeight.Medium,
+                                shadow = headerShadow,
+                            )
+                            val iconSz = if (compact) 13.dp else 17.dp
+                            Column(
+                                horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = modifier.fillMaxWidth(),
+                            ) {
+                                if (options.date) {
+                                    Text(dateText, color = headerInk, style = textStyle)
+                                }
+                                if (showWidgets && widgetEntries.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(
+                                            if (compact) 8.dp else 12.dp,
+                                            if (centered) Alignment.CenterHorizontally else Alignment.Start,
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.fillMaxWidth().collapseLockWidgets(expandProgress),
+                                    ) {
+                                        widgetEntries.forEach { (ic, lbl) ->
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(ic, null, tint = headerInk.copy(alpha = 0.90f), modifier = Modifier.size(iconSz))
+                                                Text(lbl, color = headerInk.copy(alpha = 0.94f), style = textStyle)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (!theme.glass) {
-                        // Вёрстка Google Pixel Android 15/16 M3 Expressive:
-                        // - Для Expressive (20/28) и Serif (19/36): лёгкая строка At a Glance сверху слева;
-                        // - Для Bold Block (15/43): дата и At a Glance по центру прямо под часами;
-                        // - Крупные скульптурные 2-строчные часы в визуальном центре верхней половины экрана.
-                        Column(
-                            Modifier
-                                .padding(top = if (compact) 4.dp else 8.dp)
-                                .fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            if (!pixelBlockBelow && (options.date || (hasAnyWidget && showWidgets))) {
-                                PixelAtAGlanceRow(
-                                    centered = false,
-                                    modifier = Modifier.padding(
-                                        start = if (compact) 2.dp else 6.dp,
-                                        end = if (compact) 2.dp else 6.dp,
-                                    ),
-                                )
-                            }
-                            val topBreathing = when {
-                                compact -> if (pixelBlockBelow) 14.dp else 12.dp
-                                notifications.isNotEmpty() && !notifHidden -> if (pixelBlockBelow) 18.dp else 14.dp
-                                pixelBlockBelow -> 56.dp
-                                options.face == LockClockFace.SERIF -> 32.dp
-                                else -> 48.dp
-                            }
-                            Spacer(Modifier.height(topBreathing))
+                        if (!theme.glass) {
+                            // Вёрстка Google Pixel Android 15/16 M3 Expressive:
+                            // - Для Expressive (20/28) и Serif (19/36): лёгкая строка At a Glance сверху слева;
+                            // - Для Bold Block (15/43): дата и At a Glance по центру прямо под часами;
+                            // - Крупные скульптурные 2-строчные часы в визуальном центре верхней половины экрана.
+                            Column(
+                                Modifier
+                                    .padding(top = if (compact) 4.dp else 8.dp)
+                                    .fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (!pixelBlockBelow && (options.date || (hasAnyWidget && showWidgets))) {
+                                    PixelAtAGlanceRow(
+                                        centered = false,
+                                        modifier = Modifier.padding(
+                                            start = if (compact) 2.dp else 6.dp,
+                                            end = if (compact) 2.dp else 6.dp,
+                                        ),
+                                    )
+                                }
+                                val topBreathing = when {
+                                    compact -> if (pixelBlockBelow) 14.dp else 12.dp
+                                    notifications.isNotEmpty() && !notifHidden -> if (pixelBlockBelow) 18.dp else 14.dp
+                                    pixelBlockBelow -> 56.dp
+                                    options.face == LockClockFace.SERIF -> 32.dp
+                                    else -> 48.dp
+                                }
+                                Spacer(Modifier.height(topBreathing))
 
-                            LockClockDisplay(
-                                time = time,
-                                options = options,
-                                compact = compact,
-                                maxWidthDp = clockWidthDp,
-                                maxHeightDp = containerH,
-                                accent = accent,
-                                wallpaper = wallImage,
-                                wallpaperLayout = wallpaperLayout,
-                                lightWall = topWallLight,
-                                compressProgress = expandProgress,
-                                tilt = { tiltState.value },
-                                modifier = Modifier
-                                    .then(
-                                        if (onEditClock != null) {
-                                            Modifier.combinedClickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null,
-                                                onLongClickLabel = stringResource(R.string.lock_customize_btn),
-                                                onLongClick = onEditClock,
-                                                onClick = { notifExpanded = false },
-                                            )
-                                        } else Modifier
-                                    ),
-                            )
-
-                            if (pixelBlockBelow && (options.date || (hasAnyWidget && showWidgets))) {
-                                PixelAtAGlanceRow(
-                                    centered = true,
-                                    modifier = Modifier.padding(top = if (compact) 8.dp else 18.dp),
-                                )
-                            }
-                        }
-                    } else {
-                        Column(
-                            Modifier
-                                .padding(top = if (compact) 4.dp else 14.dp)
-                                .fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            if (!compact && options.unlockStyle == LockUnlockStyle.FINGERPRINT) {
-                                Icon(
-                                    Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    tint = headerInk.copy(alpha = 0.88f),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.height(6.dp))
-                            }
-                            if (options.date) {
-                                Text(
-                                    dateFormat.format(now),
-                                    color = headerInk,
-                                    style = MaterialTheme.typography.titleLarge.copy(
-                                        fontSize = if (compact) 14.sp else 22.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        shadow = headerShadow,
-                                    ),
-                                )
-                                Spacer(Modifier.height(if (compact) 2.dp else 4.dp))
-                            }
-
-                            LockClockDisplay(
-                                time = time,
-                                options = options,
-                                compact = compact,
-                                maxWidthDp = clockWidthDp,
-                                maxHeightDp = containerH,
-                                accent = accent,
-                                wallpaper = wallImage,
-                                wallpaperLayout = wallpaperLayout,
-                                lightWall = topWallLight,
-                                compressProgress = expandProgress,
-                                tilt = { tiltState.value },
-                                modifier = Modifier
-                                    .then(
-                                        if (onEditClock != null) {
-                                            Modifier.combinedClickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null,
-                                                onLongClickLabel = stringResource(R.string.lock_customize_btn),
-                                                onLongClick = onEditClock,
-                                                onClick = { notifExpanded = false },
-                                            )
-                                        } else Modifier
-                                    ),
-                            )
-
-                            if (hasAnyWidget && showWidgets) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                LockClockDisplay(
+                                    time = time,
+                                    options = options,
+                                    compact = compact,
+                                    maxWidthDp = clockWidthDp,
+                                    maxHeightDp = containerH,
+                                    heightLimitDp = clockLimit,
+                                    accent = accent,
+                                    wallpaper = wallImage,
+                                    wallpaperLayout = wallpaperLayout,
+                                    lightWall = topWallLight,
+                                    compressProgress = expandProgress,
+                                    tilt = { tiltState.value },
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .collapseLockWidgets(expandProgress)
-                                        .padding(top = if (compact) 6.dp else 12.dp),
-                                ) {
-                                    widgetEntries.forEach { (ic, lbl) -> LockWidgetChip(ic, lbl, compact) }
+                                        .then(
+                                            if (onEditClock != null) {
+                                                Modifier.combinedClickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null,
+                                                    onLongClickLabel = stringResource(R.string.lock_customize_btn),
+                                                    onLongClick = onEditClock,
+                                                    onClick = { notifExpanded = false },
+                                                )
+                                            } else Modifier
+                                        ),
+                                )
+
+                                if (pixelBlockBelow && (options.date || (hasAnyWidget && showWidgets))) {
+                                    PixelAtAGlanceRow(
+                                        centered = true,
+                                        modifier = Modifier.padding(top = if (compact) 8.dp else 18.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                Modifier
+                                    .padding(top = if (compact) 4.dp else 14.dp)
+                                    .fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                val batteryHeader = !options.date && widgetEntries.singleOrNull()?.first == Icons.Rounded.BatteryFull
+                                if (options.date || batteryHeader) {
+                                    Text(
+                                        if (batteryHeader) widgetEntries.first().second else dateText,
+                                        color = headerInk,
+                                        style = MaterialTheme.typography.titleLarge.copy(
+                                            fontSize = if (compact) 14.sp else 22.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            shadow = headerShadow,
+                                        ),
+                                    )
+                                    Spacer(Modifier.height(if (compact) 2.dp else 4.dp))
+                                }
+
+                                LockClockDisplay(
+                                    time = time,
+                                    options = options,
+                                    compact = compact,
+                                    maxWidthDp = clockWidthDp,
+                                    maxHeightDp = containerH,
+                                    heightLimitDp = clockLimit,
+                                    accent = accent,
+                                    wallpaper = wallImage,
+                                    wallpaperLayout = wallpaperLayout,
+                                    lightWall = topWallLight,
+                                    compressProgress = expandProgress,
+                                    tilt = { tiltState.value },
+                                    modifier = Modifier
+                                        .then(
+                                            if (onEditClock != null) {
+                                                Modifier.combinedClickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null,
+                                                    onLongClickLabel = stringResource(R.string.lock_customize_btn),
+                                                    onLongClick = onEditClock,
+                                                    onClick = { notifExpanded = false },
+                                                )
+                                            } else Modifier
+                                        ),
+                                )
+
+                                if (hasAnyWidget && showWidgets && !batteryHeader) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .collapseLockWidgets(expandProgress)
+                                            .padding(top = if (compact) 6.dp else 12.dp),
+                                    ) {
+                                        val ink = if (wallSample?.widgetsOnLight ?: lightNotifWall) Color(0xFF171417) else Color.White
+                                        widgetEntries.forEach { (ic, lbl) -> LockWidgetLine(ic, lbl, compact, ink) }
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // Настраиваемое положение уведомлений: от 0f (сразу после виджетов) до 1f (внизу экрана);
-                    // при раскрытии стопки плавно поднимается к верху, мягкое затухание граней делает сам LockNotificationStack
-                    val notifPos = options.notificationsPosition.coerceIn(0f, 1f)
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(top = 10.dp),
-                        contentAlignment = Alignment.TopCenter,
-                    ) {
-                        if (!compact && notifications.isNotEmpty()) {
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .layout { measurable, constraints ->
-                                        val child = measurable.measure(constraints.copy(minHeight = 0))
-                                        val freeY = (constraints.maxHeight - child.height).coerceAtLeast(0)
-                                        val frac = notifPos * (1f - expandProgress())
-                                        layout(constraints.maxWidth, constraints.maxHeight) {
-                                            child.placeRelative(0, (freeY * frac).roundToInt())
-                                        }
-                                    },
-                            ) {
-                            LockNotificationVisibility(visible = !notifHidden) {
-                                LockNotificationStack(
-                                    notifications = notifications,
-                                    expanded = notifExpanded,
-                                    expandProgress = expandProgress,
-                                    sharpWall = sharpWall,
-                                    lightWall = lightNotifWall,
-                                    onExpand = {
-                                        notifDragging = false
-                                        notifExpanded = true
-                                    },
-                                    onCollapse = {
-                                        notifDragging = false
-                                        notifExpanded = false
-                                    },
-                                    onDragExpand = { p ->
-                                        notifDragging = true
-                                        notifDragProgress = p
-                                    },
-                                    onDragSettle = { shouldExpand ->
-                                        notifDragging = false
-                                        notifExpanded = shouldExpand
-                                    },
-                                    onHideDown = {
-                                        haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
-                                        notifDragging = false
-                                        notifExpanded = false
-                                        notifHidden = true
-                                    },
-                                    onOpen = { item ->
-                                        haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                        runCatching { item.contentIntent?.send() }
-                                        unlock?.invoke()
-                                    },
-                                    onLongPressItem = { item ->
-                                        haptics.play(HapticKind.HEAVY, HapticGroup.TOUCH)
-                                        actionNotif = item
-                                    },
-                                    onSwipeDismiss = { key ->
-                                        haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
-                                        LockNotifications.dismiss(key)
-                                    },
-                                )
-                            }
+                        // Настраиваемое положение уведомлений: от 0f (сразу после виджетов) до 1f (внизу экрана);
+                        // при раскрытии стопки плавно поднимается к верху, мягкое затухание граней делает сам LockNotificationStack
+                        val notifPos = options.notificationsPosition.coerceIn(0f, 1f)
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(top = 10.dp),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            if (!compact && notifications.isNotEmpty()) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .layout { measurable, constraints ->
+                                            val child = measurable.measure(constraints.copy(minHeight = 0))
+                                            val freeY = (constraints.maxHeight - child.height).coerceAtLeast(0)
+                                            val frac = notifPos * (1f - expandProgress())
+                                            layout(constraints.maxWidth, constraints.maxHeight) {
+                                                child.placeRelative(0, (freeY * frac).roundToInt())
+                                            }
+                                        },
+                                ) {
+                                    LockNotificationVisibility(visible = !notifHidden) {
+                                        LockNotificationStack(
+                                            notifications = notifications,
+                                            expanded = notifExpanded,
+                                            expandProgress = expandProgress,
+                                            sharpWall = sharpWall,
+                                            lightWall = lightNotifWall,
+                                            onExpand = {
+                                                notifDragging = false
+                                                notifExpanded = true
+                                            },
+                                            onCollapse = {
+                                                notifDragging = false
+                                                notifExpanded = false
+                                            },
+                                            onDragExpand = { p ->
+                                                notifDragging = true
+                                                notifDragProgress = p
+                                            },
+                                            onDragSettle = { shouldExpand ->
+                                                notifDragging = false
+                                                notifExpanded = shouldExpand
+                                            },
+                                            onHideDown = {
+                                                haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
+                                                notifDragging = false
+                                                notifExpanded = false
+                                                notifHidden = true
+                                            },
+                                            onOpen = { item ->
+                                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                                runCatching { item.contentIntent?.send() }
+                                                unlock?.invoke()
+                                            },
+                                            onLongPressItem = { item ->
+                                                haptics.play(HapticKind.HEAVY, HapticGroup.TOUCH)
+                                                actionNotif = item
+                                            },
+                                            onSwipeDismiss = { key ->
+                                                haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
+                                                LockNotifications.dismiss(key)
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
+
                     }
 
                     Column(
@@ -1346,8 +1338,7 @@ private fun LockScreenViewStage(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
                     ) {
-                        val fpOffset = if (compact) 0f else options.fingerprintOffsetY.coerceIn(0f, 160f)
-                        if (options.unlockStyle != LockUnlockStyle.SYSTEM) {
+                        if (hasUnlock) {
                             // Реальное место в вёрстке вместо отрицательного offset: уведомления сверху никогда не залезут на замок/отпечаток!
                             LockUnlockControl(
                                 style = options.unlockStyle,
@@ -1368,11 +1359,11 @@ private fun LockScreenViewStage(
                         }
 
                         Row(
-                            Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 12.dp),
+                            Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else if (theme.glass) 22.dp else 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val btnSize = if (compact) 40.dp else if (theme.glass) 62.dp else 58.dp
+                            val btnSize = lockShortcutSize(compact, theme.glass)
                             if (options.leftShortcut != LockShortcut.NONE) {
                                 LockGlassQuickButton(
                                     icon = options.leftShortcut.icon(),
@@ -1389,7 +1380,7 @@ private fun LockScreenViewStage(
                                 Spacer(Modifier.size(btnSize))
                             }
 
-                            val showBottomHint = !compact && (theme.glass || (notifHidden && notifications.isNotEmpty()))
+                            val showBottomHint = !compact && notifHidden && notifications.isNotEmpty()
                             Box(
                                 Modifier
                                     .weight(1f)
@@ -1406,19 +1397,13 @@ private fun LockScreenViewStage(
                                         Shadow(Color.Black.copy(alpha = 0.35f), Offset(0f, 1.5f), 4f)
                                     } else null
                                     Text(
-                                        if (notifHidden && notifications.isNotEmpty()) {
-                                            stringResource(R.string.lock_notifications_show)
-                                        } else {
-                                            stringResource(R.string.lock_swipe_hint)
-                                        },
+                                        stringResource(R.string.lock_notifications_show),
                                         color = hintColor,
                                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.labelMedium.copy(shadow = hintShadow),
-                                        modifier = if (notifHidden && notifications.isNotEmpty()) {
-                                            Modifier.clickable { notifHidden = false }
-                                        } else Modifier,
+                                        modifier = Modifier.clickable { notifHidden = false },
                                     )
                                 }
                             }
@@ -1536,10 +1521,10 @@ private fun LockScreenViewStage(
                                 color = menuBg,
                                 alpha = 0.66f,
                                 frosted = true,
-                                tintAlphaOverride = 0.64f,
+                                tintAlphaOverride = 0.82f,
                                 shadow = true,
                                 contentColor = ink,
-                                modifier = Modifier.width(248.dp).liquidPress(),
+                                modifier = Modifier.width(248.dp).liquidPress(draggablePanel = true),
                             ) { menuContent() }
                         } else {
                             Surface(
@@ -1569,60 +1554,66 @@ private fun Modifier.collapseLockWidgets(progress: () -> Float): Modifier = clip
     .graphicsLayer { alpha = (1f - progress() / LOCK_WIDGET_HIDE_PROGRESS).coerceIn(0f, 1f) }
 
 @Composable
-private fun LockWidgetChip(icon: ImageVector, label: String, compact: Boolean) {
+private fun lockWidgetEntries(now: Date, sys24: Boolean, options: LockScreenOptions): List<Pair<ImageVector, String>> {
+    val context = LocalContext.current
     val theme = LocalThemeSpec.current
-    if (theme.glass) {
-        LiquidSurface(
-            shape = CircleShape,
-            color = Color.White,
-            alpha = 0.24f,
-            frosted = false,
-            shadow = false,
-            blockTouches = false,
-        ) {
-            Row(
-                Modifier.padding(horizontal = if (compact) 10.dp else 15.dp, vertical = if (compact) 5.dp else 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(icon, null, tint = Color.White, modifier = Modifier.size(if (compact) 14.dp else 19.dp))
-                Text(
-                    label,
-                    color = Color.White,
-                    style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+    val alarmFormat = remember(sys24) {
+        SimpleDateFormat(DateFormat.getBestDateTimePattern(Locale.getDefault(), if (sys24) "EEE Hm" else "EEE hm"), Locale.getDefault())
+    }
+    val calDayFormat = remember { SimpleDateFormat("d MMM", Locale.getDefault()) }
+    val battery = remember(now, options.battery) {
+        if (options.battery) context.getSystemService(BatteryManager::class.java)
+            .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 0..100 }
+        else null
+    }
+    val alarm = remember(now, options.alarm) {
+        if (options.alarm) context.getSystemService(AlarmManager::class.java).nextAlarmClock?.triggerTime
+        else null
+    }
+    val wifiOn = remember(now, options.network) {
+        if (!options.network) false
+        else runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        }.getOrDefault(false)
+    }
+    val weekNum = remember(now, options.weekInfo) {
+        Calendar.getInstance().apply { this.time = now }.get(Calendar.WEEK_OF_YEAR)
+    }
+
+    return buildList {
+        if (alarm != null) add(Icons.Rounded.Alarm to alarmFormat.format(Date(alarm)))
+        if (battery != null) add(Icons.Rounded.BatteryFull to stringResource(R.string.lock_percent, battery))
+        // Не дублируем календарную дату, если дата уже показана в этой же строке At a Glance
+        if (options.calendar && (!options.date || theme.glass)) {
+            add(Icons.Rounded.CalendarToday to calDayFormat.format(now))
         }
-    } else {
-        // Material 3 Expressive: чистая тональная капсула AssistChip без глянцевых рамок и свечения
-        val cs = MaterialTheme.colorScheme
-        val chipShape = if (theme.lite) RoundedCornerShape(if (compact) 10.dp else 12.dp) else CircleShape
-        val bg = cs.surfaceContainerHigh
-        val fg = cs.onSurface
-        val iconTint = if (theme.lite) cs.onSurfaceVariant else cs.primary
-        Row(
-            Modifier
-                .m3LockSurface(
-                    shape = chipShape,
-                    containerColor = bg,
-                    blurAlpha = 0.86f,
-                )
-                .padding(
-                    horizontal = if (compact) 10.dp else 14.dp,
-                    vertical = if (compact) 5.dp else 7.dp,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 7.dp),
-        ) {
-            Icon(icon, null, tint = iconTint, modifier = Modifier.size(if (compact) 14.dp else 18.dp))
-            Text(
-                label,
-                color = fg,
-                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
+        if (options.network) add(
+            (if (wifiOn) Icons.Rounded.Wifi else Icons.Rounded.WifiOff) to
+                stringResource(if (wifiOn) R.string.lock_widget_wifi_on else R.string.lock_widget_offline),
+        )
+        if (options.weekInfo) add(Icons.Rounded.CalendarMonth to stringResource(R.string.lock_widget_week_fmt, weekNum))
+    }
+}
+
+@Composable
+private fun LockWidgetLine(icon: ImageVector, label: String, compact: Boolean, ink: Color) {
+    Row(
+        Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(icon, null, tint = ink, modifier = Modifier.size(if (compact) 14.dp else 19.dp))
+        Text(
+            label,
+            color = ink,
+            style = (if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.titleMedium).copy(
+                shadow = if (ink == Color.White) Shadow(Color.Black.copy(alpha = 0.48f), Offset(0f, 1f), 5f) else null,
+            ),
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
@@ -1765,8 +1756,8 @@ private fun LockCollectionsStage(
     val dateStr = remember(now) {
         SimpleDateFormat(DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEE d MMM"), Locale.getDefault()).format(now)
     }
-    val screenBg = if (theme.glass) Color.Black else cs.surface
-    val titleColor = if (theme.glass) Color.White.copy(alpha = 0.92f) else cs.onSurface
+    val screenBg = cs.surface
+    val titleColor = cs.onSurface
     val cardCorner = theme.uniformCorner ?: 38.dp
 
     Column(
@@ -1806,6 +1797,12 @@ private fun LockCollectionsStage(
                     }
                 }
             }
+            val lightPhoto by produceState(false, bmp) {
+                val image = bmp ?: return@produceState
+                value = withContext(Dispatchers.Default) {
+                    prepareSharpLockWall(image.asAndroidBitmap(), 0f)?.topIsLight == true
+                }
+            }
             val cardShape = RoundedCornerShape(cardCorner)
             val wallpaperLayout = remember { mutableStateOf<LayoutCoordinates?>(null) }
             val isActive = entry.id == activeId
@@ -1836,8 +1833,8 @@ private fun LockCollectionsStage(
                 ) {
                     if (entry.options.date) {
                         Text(
-                            dateStr,
-                            color = Color.White,
+                            dateStr.replaceFirstChar { it.uppercase() },
+                            color = if (lightPhoto) Color(0xFF171417) else Color.White,
                             style = MaterialTheme.typography.titleSmall.copy(
                                 fontWeight = FontWeight.SemiBold,
                                 shadow = Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 1.5f), 5f),
@@ -1853,6 +1850,7 @@ private fun LockCollectionsStage(
                         maxHeightDp = 420f,
                         accent = accent,
                         wallpaper = bmp,
+                        lightWall = lightPhoto,
                         wallpaperLayout = wallpaperLayout,
                     )
                 }
@@ -1915,7 +1913,7 @@ private fun LockCollectionsStage(
         ) {
             repeat(collections.size) { i ->
                 val sel = i == pagerState.currentPage
-                val dotColor = if (theme.glass) Color.White.copy(alpha = if (sel) 0.95f else 0.30f)
+                val dotColor = if (theme.glass) titleColor.copy(alpha = if (sel) 0.95f else 0.30f)
                 else if (sel) cs.primary else cs.outlineVariant
                 val dotW by animateDpAsState(
                     if (sel && !theme.glass) 22.dp else 7.dp,
@@ -1948,11 +1946,7 @@ private fun LockCollectionsStage(
                         .height(48.dp)
                         .liquidPress()
                         .clip(customizeShape)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color(0xFF283458).copy(alpha = 0.85f), Color(0xFF12141E).copy(alpha = 0.92f)),
-                            ),
-                        )
+                        .background(cs.surfaceContainerHighest)
                         .cornerGlints(customizeShape, 0.95f)
                         .clickable {
                             haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
@@ -1962,7 +1956,7 @@ private fun LockCollectionsStage(
                 ) {
                     Text(
                         stringResource(R.string.lock_customize_btn),
-                        color = Color.White,
+                        color = titleColor,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1974,7 +1968,7 @@ private fun LockCollectionsStage(
                         .size(52.dp)
                         .liquidPress()
                         .clip(plusShape)
-                        .background(Color(0xFF1C1E28))
+                        .background(cs.surfaceContainerHighest)
                         .cornerGlints(plusShape, 0.95f)
                         .clickable {
                             haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
@@ -1982,7 +1976,7 @@ private fun LockCollectionsStage(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.Add, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                    Icon(Icons.Rounded.Add, null, tint = titleColor, modifier = Modifier.size(24.dp))
                 }
             } else {
                 Button(
@@ -2051,8 +2045,8 @@ private fun LockCustomizeStage(
         }
     }
     var editingClock by remember { mutableStateOf(false) }
+    var editingColor by remember { mutableStateOf(false) }
     var editingFingerprint by remember { mutableStateOf(false) }
-    val editTilt = rememberLockTilt(active = true)
 
     val context = LocalContext.current
     val handlePhoto: (android.net.Uri?) -> Unit = { uri ->
@@ -2115,16 +2109,17 @@ private fun LockCustomizeStage(
     val settings = LocalSettings.current
     val wallpaperLayout = remember { mutableStateOf<LayoutCoordinates?>(null) }
     val canLib = theme.glass && Build.VERSION.SDK_INT >= 33 && previewWall != null
-    val editWallSample by produceState<LockWallSample?>(null, previewWall, (settings.blurStrength * 4f).roundToInt()) {
-        value = withContext(Dispatchers.Default) {
-            val src = previewWall?.asAndroidBitmap() ?: return@withContext null
-            prepareSharpLockWall(src, settings.blurStrength)
-        }
-    }
+    val surfaceBlur = if (theme.accentChrome && !LocalFx.current.lite) settings.blurStrength.coerceAtLeast(0.75f) else 0f
+    val editWallSample = rememberLockSample(previewWall, surfaceBlur)
 
     val (now, is24) = rememberTime(0)
+    val editTilt = rememberLockTilt(
+        active = canLib && editWallSample?.topIsLight != true &&
+            (draft.face == LockClockFace.LIQUID || draft.face == LockClockFace.SOFT),
+    )
     val editCtx = LocalContext.current
     val sys24 = is24 || isSystem24Hour(editCtx)
+    val activeWidgets = lockWidgetEntries(now, sys24, draft)
     val timePattern = lockClockTimePattern(sys24, draft.face)
     val time = remember(now, timePattern) { SimpleDateFormat(timePattern, Locale.getDefault()).format(now) }
     val dateStr = remember(now) { SimpleDateFormat(DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEE d MMM"), Locale.getDefault()).format(now) }
@@ -2166,18 +2161,12 @@ private fun LockCustomizeStage(
                 val editShadow = if (!editTopLight) Shadow(Color.Black.copy(alpha = 0.30f), Offset(0f, 1.5f), 5f) else null
                 val bottomInk = if (editBottomLight) Color(0xFF1B1B1F) else Color.White
                 val bottomShadow = if (!editBottomLight) Shadow(Color.Black.copy(alpha = 0.35f), Offset(0f, 1.5f), 4f) else null
-                val activeWidgets = buildList {
-                    if (draft.battery) add(Icons.Rounded.BatteryFull to stringResource(R.string.lock_battery))
-                    if (draft.alarm) add(Icons.Rounded.Alarm to stringResource(R.string.lock_alarm))
-                    if (draft.calendar) add(Icons.Rounded.CalendarToday to stringResource(R.string.lock_widget_calendar))
-                    if (draft.network) add(Icons.Rounded.Wifi to stringResource(R.string.lock_widget_wifi_on))
-                    if (draft.weekInfo) add(Icons.Rounded.CalendarMonth to stringResource(R.string.lock_widget_week))
-                }
                 Column(
                     Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.systemBars)
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                        .then(if (maxH < 740f) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
@@ -2213,7 +2202,7 @@ private fun LockCustomizeStage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            dateStr,
+                            dateStr.replaceFirstChar { it.uppercase() },
                             color = editInk.copy(alpha = if (draft.date) 0.96f else 0.38f),
                             style = MaterialTheme.typography.titleMedium.copy(shadow = editShadow),
                             fontWeight = FontWeight.SemiBold,
@@ -2222,23 +2211,8 @@ private fun LockCustomizeStage(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Часы (тап — шторка стиля, угол — ресайз)
-                    val clockFrameShape = RoundedCornerShape(24.dp)
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.94f)
-                            .clip(clockFrameShape)
-                            .border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), clockFrameShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = ripple(),
-                            ) {
-                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                editingClock = true
-                            }
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    var clockBounds by remember { mutableStateOf<Rect?>(null) }
+                    Box(Modifier.fillMaxWidth(0.94f).padding(6.dp)) {
                         LockClockDisplay(
                             time = time,
                             options = draft,
@@ -2250,70 +2224,69 @@ private fun LockCustomizeStage(
                             wallpaperLayout = wallpaperLayout,
                             lightWall = editTopLight,
                             tilt = { editTilt.value },
+                            onGlyphBounds = { clockBounds = it },
                         )
-                        var handleWindowPos by remember { mutableStateOf(Offset.Zero) }
-                        val latestDraft by rememberUpdatedState(draft)
-                        val handleColor = cs.primary
-                        Canvas(
-                            Modifier
-                                .align(Alignment.BottomEnd)
-                                .offset(x = 4.dp, y = 4.dp)
-                                .size(44.dp)
-                                .onGloballyPositioned { handleWindowPos = it.positionInWindow() }
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        down.consume()
-                                        val startWinX = handleWindowPos.x + down.position.x
-                                        val startWinY = handleWindowPos.y + down.position.y
-                                        val startW = latestDraft.width
-                                        val tall = latestDraft.face == LockClockFace.LIQUID
-                                        val heightUnits = if (tall) TALL_CLOCK_HEIGHT_PER_UNIT else 152f
-                                        val visibleHeight = computeLockClockHeightDp(latestDraft, false, maxW * 0.88f, maxH * 0.72f)
-                                        val startH = if (tall) 0.70f + (visibleHeight - TALL_CLOCK_MIN_HEIGHT) / heightUnits
-                                        else latestDraft.height
-                                        val widthSteps = (maxW * if (tall) 0.43f else 0.88f).dp
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!change.pressed) break
-                                            change.consume()
-                                            val curWinX = handleWindowPos.x + change.position.x
-                                            val curWinY = handleWindowPos.y + change.position.y
-                                            val dh = (curWinY - startWinY) / heightUnits.dp.toPx()
-                                            val dw = (curWinX - startWinX) / widthSteps.toPx().coerceAtLeast(1f)
-                                            draft = latestDraft.copy(
-                                                height = if (abs(dh) >= 0.01f) (startH + dh).coerceIn(0.70f, 3.20f)
-                                                else latestDraft.height,
-                                                width = (startW + dw).coerceIn(0.60f, 1.20f),
-                                            )
+                        val bounds = clockBounds
+                        if (bounds != null) {
+                            ClockEditTarget(bounds, cs.outlineVariant.copy(alpha = 0.65f)) {
+                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                editingClock = true
+                            }
+                            var handleWindowPos by remember { mutableStateOf(Offset.Zero) }
+                            val latestDraft by rememberUpdatedState(draft)
+                            val handleColor = cs.primary
+                            Canvas(
+                                Modifier
+                                    .clockResizeHandle(bounds, 44.dp)
+                                    .size(44.dp)
+                                    .onGloballyPositioned { handleWindowPos = it.positionInWindow() }
+                                    .pointerInput(Unit) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            down.consume()
+                                            val startWinX = handleWindowPos.x + down.position.x
+                                            val startWinY = handleWindowPos.y + down.position.y
+                                            val startW = latestDraft.width
+                                            val tall = latestDraft.face == LockClockFace.LIQUID
+                                            val clockSize = LockClockSize(maxW * 0.88f, maxH * 0.72f)
+                                            val startH = latestDraft.height
+                                            val startDp = clockSize.heightFor(startH)
+                                            val widthSteps = (maxW * if (tall) 0.43f else 0.88f).dp
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                if (!change.pressed) break
+                                                change.consume()
+                                                val curWinX = handleWindowPos.x + change.position.x
+                                                val curWinY = handleWindowPos.y + change.position.y
+                                                val dh = (curWinY - startWinY) / density
+                                                val dw = (curWinX - startWinX) / widthSteps.toPx().coerceAtLeast(1f)
+                                                draft = latestDraft.copy(
+                                                    height = if (tall) clockSize.scaleFor(startDp + dh)
+                                                    else (startH + dh / 152f).coerceIn(0.70f, LOCK_CLOCK_DEFAULT_MAX_HEIGHT),
+                                                    width = (startW + dw).coerceIn(0.60f, 1.20f),
+                                                )
+                                            }
                                         }
-                                    }
-                                },
-                        ) {
-                            val pad = 10.dp.toPx()
-                            drawArc(
-                                color = handleColor,
-                                startAngle = 8f,
-                                sweepAngle = 74f,
-                                useCenter = false,
-                                topLeft = Offset(pad, pad),
-                                size = androidx.compose.ui.geometry.Size(size.width - pad * 2f, size.height - pad * 2f),
-                                style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round),
-                            )
+                                    },
+                            ) {
+                                val pad = 10.dp.toPx()
+                                drawArc(
+                                    color = handleColor,
+                                    startAngle = 8f,
+                                    sweepAngle = 74f,
+                                    useCenter = false,
+                                    topLeft = Offset(pad, pad),
+                                    size = androidx.compose.ui.geometry.Size(size.width - pad * 2f, size.height - pad * 2f),
+                                    style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round),
+                                )
+                            }
                         }
                     }
 
                     Spacer(Modifier.height(10.dp))
 
                     // Строка At a Glance виджетов (тап открывает выбор виджетов)
-                    val editorWidgetPreviews = buildList {
-                        if (draft.battery) add(Icons.Rounded.BatteryFull to "85%")
-                        if (draft.alarm) add(Icons.Rounded.Alarm to "07:30")
-                        if (draft.calendar) add(Icons.Rounded.CalendarToday to dateStr)
-                        if (draft.network) add(Icons.Rounded.Wifi to stringResource(R.string.lock_widget_wifi_on))
-                        if (draft.weekInfo) add(Icons.Rounded.CalendarMonth to stringResource(R.string.lock_widget_week))
-                    }
                     FlowRow(
                         Modifier
                             .clip(CircleShape)
@@ -2329,7 +2302,7 @@ private fun LockCustomizeStage(
                         horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (editorWidgetPreviews.isEmpty()) {
+                        if (activeWidgets.isEmpty()) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(Icons.Rounded.Add, null, tint = editInk.copy(alpha = 0.85f), modifier = Modifier.size(16.dp))
                                 Text(
@@ -2339,7 +2312,7 @@ private fun LockCustomizeStage(
                                 )
                             }
                         } else {
-                            editorWidgetPreviews.forEach { (ic, lbl) ->
+                            activeWidgets.forEach { (ic, lbl) ->
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Icon(ic, null, tint = editInk.copy(alpha = 0.90f), modifier = Modifier.size(15.dp))
                                     Text(
@@ -2378,13 +2351,13 @@ private fun LockCustomizeStage(
                             ) { Icon(Icons.Rounded.PhotoLibrary, stringResource(R.string.lock_wallpaper_pick)) }
 
                             FilledTonalIconButton(
-                                onClick = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); draft = draft.copy(useAccent = !draft.useAccent) },
+                                onClick = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); editingColor = true },
                                 shapes = IconButtonDefaults.shapes(),
                                 colors = IconButtonDefaults.filledTonalIconButtonColors(
                                     containerColor = if (draft.useAccent) cs.primary else cs.surfaceContainerHighest,
                                     contentColor = if (draft.useAccent) cs.onPrimary else cs.onSurface,
                                 ),
-                            ) { Icon(Icons.Rounded.Contrast, stringResource(R.string.lock_accent)) }
+                            ) { Icon(Icons.Rounded.Palette, stringResource(R.string.clock_color)) }
 
                             FilledTonalIconButton(
                                 onClick = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); editingClock = true },
@@ -2404,7 +2377,7 @@ private fun LockCustomizeStage(
                                 ),
                             ) { Icon(Icons.Rounded.AddCircle, stringResource(R.string.lock_widgets)) }
 
-                            FilledTonalIconButton(
+                            if (draft.unlockStyle.hasButton) FilledTonalIconButton(
                                 onClick = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); editingFingerprint = true },
                                 shapes = IconButtonDefaults.shapes(),
                                 colors = IconButtonDefaults.filledTonalIconButtonColors(
@@ -2485,19 +2458,16 @@ private fun LockCustomizeStage(
             } else {
                 // ---------- Apple iOS 26 Liquid Glass: чистая вертикальная раскладка редактора без наложений ----------
                 val editTopLight = editWallSample?.topIsLight ?: false
-                val frameBorderColor = Color.White.copy(alpha = 0.45f)
-                val activeWidgets = buildList {
-                    if (draft.battery) add(Icons.Rounded.BatteryFull to "85%")
-                    if (draft.alarm) add(Icons.Rounded.Alarm to "07:30")
-                    if (draft.calendar) add(Icons.Rounded.CalendarToday to dateStr)
-                    if (draft.network) add(Icons.Rounded.Wifi to stringResource(R.string.lock_widget_wifi_on))
-                    if (draft.weekInfo) add(Icons.Rounded.CalendarMonth to stringResource(R.string.lock_widget_week))
-                }
+                val editInk = if (editTopLight) Color(0xFF171417) else Color.White
+                val tools = rememberLockSheetStyle()
+                val toolbar = if (com.example.expressivelauncher.ui.lightGlassSurface()) Color.White else LiquidDarkMenuColor
+                val frameBorderColor = editInk.copy(alpha = 0.45f)
                 Column(
                     Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.systemBars)
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                        .then(if (maxH < 740f) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     // Верхняя панель iOS 26 Liquid Glass: Отмена / Готово
@@ -2531,8 +2501,8 @@ private fun LockCustomizeStage(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            dateStr,
-                            color = Color.White.copy(alpha = if (draft.date) 0.96f else 0.42f),
+                            dateStr.replaceFirstChar { it.uppercase() },
+                            color = editInk.copy(alpha = if (draft.date) 0.96f else 0.42f),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -2540,19 +2510,8 @@ private fun LockCustomizeStage(
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Часы Liquid Glass с ручкой изменения размера в правом нижнем углу
-                    val clockFrameShape = RoundedCornerShape(26.dp)
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.96f)
-                            .border(1.2.dp, frameBorderColor, clockFrameShape)
-                            .clickable {
-                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                editingClock = true
-                            }
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    var clockBounds by remember { mutableStateOf<Rect?>(null) }
+                    Box(Modifier.fillMaxWidth(0.96f).padding(6.dp)) {
                         LockClockDisplay(
                             time = time,
                             options = draft,
@@ -2564,79 +2523,85 @@ private fun LockCustomizeStage(
                             wallpaperLayout = wallpaperLayout,
                             lightWall = editTopLight,
                             tilt = { editTilt.value },
+                            onGlyphBounds = { clockBounds = it },
                         )
+                        val bounds = clockBounds
+                        if (bounds != null) {
+                            ClockEditTarget(bounds, frameBorderColor) {
+                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                editingClock = true
+                            }
 
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = showFaceBadge,
-                            enter = fadeIn() + scaleIn(initialScale = 0.9f),
-                            exit = fadeOut(),
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.86f))
-                                    .cornerGlints(CircleShape, 0.7f)
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showFaceBadge,
+                                enter = fadeIn() + scaleIn(initialScale = 0.9f),
+                                exit = fadeOut(),
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
                             ) {
-                                Text(
-                                    stringResource(draft.face.labelRes()),
-                                    color = Color(0xFF1C1C1E),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
+                                Box(
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .background(toolbar.copy(alpha = 0.90f))
+                                        .cornerGlints(CircleShape, 0.7f)
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        stringResource(draft.face.labelRes()),
+                                        color = tools.ink,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+
+                            var handleWindowPos by remember { mutableStateOf(Offset.Zero) }
+                            val latestDraft by rememberUpdatedState(draft)
+                            Canvas(
+                                Modifier
+                                    .clockResizeHandle(bounds, 48.dp)
+                                    .size(48.dp)
+                                    .onGloballyPositioned { handleWindowPos = it.positionInWindow() }
+                                    .pointerInput(Unit) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            down.consume()
+                                            val startWinX = handleWindowPos.x + down.position.x
+                                            val startWinY = handleWindowPos.y + down.position.y
+                                            val startW = latestDraft.width
+                                            val tall = latestDraft.face == LockClockFace.LIQUID
+                                            val clockSize = LockClockSize(maxW * 0.90f, maxH * 0.72f)
+                                            val startH = latestDraft.height
+                                            val startDp = clockSize.heightFor(startH)
+                                            val widthSteps = (maxW * if (tall) 0.43f else 0.90f).dp
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                if (!change.pressed) break
+                                                change.consume()
+                                                val curWinX = handleWindowPos.x + change.position.x
+                                                val curWinY = handleWindowPos.y + change.position.y
+                                                val dh = (curWinY - startWinY) / density
+                                                val dw = (curWinX - startWinX) / widthSteps.toPx().coerceAtLeast(1f)
+                                                draft = latestDraft.copy(
+                                                    height = if (tall) clockSize.scaleFor(startDp + dh)
+                                                    else (startH + dh / 152f).coerceIn(0.70f, 3.20f),
+                                                    width = (startW + dw).coerceIn(0.60f, 1.20f),
+                                                )
+                                            }
+                                        }
+                                    },
+                            ) {
+                                val pad = 10.dp.toPx()
+                                drawArc(
+                                    color = Color.White.copy(alpha = 0.95f),
+                                    startAngle = 8f,
+                                    sweepAngle = 74f,
+                                    useCenter = false,
+                                    topLeft = Offset(pad, pad),
+                                    size = androidx.compose.ui.geometry.Size(size.width - pad * 2f, size.height - pad * 2f),
+                                    style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
                                 )
                             }
-                        }
-
-                        var handleWindowPos by remember { mutableStateOf(Offset.Zero) }
-                        val latestDraft by rememberUpdatedState(draft)
-                        Canvas(
-                            Modifier
-                                .align(Alignment.BottomEnd)
-                                .offset(x = 6.dp, y = 6.dp)
-                                .size(48.dp)
-                                .onGloballyPositioned { handleWindowPos = it.positionInWindow() }
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        down.consume()
-                                        val startWinX = handleWindowPos.x + down.position.x
-                                        val startWinY = handleWindowPos.y + down.position.y
-                                        val startW = latestDraft.width
-                                        val tall = latestDraft.face == LockClockFace.LIQUID
-                                        val heightUnits = if (tall) TALL_CLOCK_HEIGHT_PER_UNIT else 152f
-                                        val visibleHeight = computeLockClockHeightDp(latestDraft, false, maxW * 0.90f, maxH * 0.72f)
-                                        val startH = if (tall) 0.70f + (visibleHeight - TALL_CLOCK_MIN_HEIGHT) / heightUnits
-                                        else latestDraft.height
-                                        val widthSteps = (maxW * if (tall) 0.43f else 0.90f).dp
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!change.pressed) break
-                                            change.consume()
-                                            val curWinX = handleWindowPos.x + change.position.x
-                                            val curWinY = handleWindowPos.y + change.position.y
-                                            val dh = (curWinY - startWinY) / heightUnits.dp.toPx()
-                                            val dw = (curWinX - startWinX) / widthSteps.toPx().coerceAtLeast(1f)
-                                            draft = latestDraft.copy(
-                                                height = if (abs(dh) >= 0.01f) (startH + dh).coerceIn(0.70f, 3.20f)
-                                                else latestDraft.height,
-                                                width = (startW + dw).coerceIn(0.60f, 1.20f),
-                                            )
-                                        }
-                                    }
-                                },
-                        ) {
-                            val pad = 10.dp.toPx()
-                            drawArc(
-                                color = Color.White.copy(alpha = 0.95f),
-                                startAngle = 8f,
-                                sweepAngle = 74f,
-                                useCenter = false,
-                                topLeft = Offset(pad, pad),
-                                size = androidx.compose.ui.geometry.Size(size.width - pad * 2f, size.height - pad * 2f),
-                                style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
-                            )
                         }
                     }
 
@@ -2645,8 +2610,8 @@ private fun LockCustomizeStage(
                     // Компактная стеклянная полоса виджетов (тап открывает выбор)
                     LiquidSurface(
                         shape = RoundedCornerShape(22.dp),
-                        color = Color.White,
-                        alpha = 0.20f,
+                        clearTint = toolbar,
+                        tintAlphaOverride = 0.74f,
                         frosted = false,
                         shadow = false,
                         blockTouches = false,
@@ -2666,14 +2631,14 @@ private fun LockCustomizeStage(
                         ) {
                             if (activeWidgets.isEmpty()) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Icon(Icons.Rounded.AddCircle, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                    Text(stringResource(R.string.lock_widgets), color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                    Icon(Icons.Rounded.AddCircle, null, tint = tools.ink, modifier = Modifier.size(18.dp))
+                                    Text(stringResource(R.string.lock_widgets), color = tools.ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                                 }
                             } else {
                                 activeWidgets.forEach { (ic, lbl) ->
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Icon(ic, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(16.dp))
-                                        Text(lbl, color = Color.White.copy(alpha = 0.94f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                        Icon(ic, null, tint = tools.ink.copy(alpha = 0.92f), modifier = Modifier.size(16.dp))
+                                        Text(lbl, color = tools.ink.copy(alpha = 0.94f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -2685,8 +2650,8 @@ private fun LockCustomizeStage(
                     // Единая стеклянная плавающая панель инструментов iOS 26 Liquid Glass (без наложений!)
                     LiquidSurface(
                         shape = CircleShape,
-                        color = Color(0xFF1C1E26),
-                        alpha = 0.56f,
+                        color = toolbar,
+                        tintAlphaOverride = 0.82f,
                         frosted = true,
                         shadow = true,
                         blockTouches = false,
@@ -2697,13 +2662,13 @@ private fun LockCustomizeStage(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             @Composable
-                            fun GlassToolBtn(icon: ImageVector, active: Boolean = false, onClick: () -> Unit) {
+                            fun GlassToolBtn(icon: ImageVector, label: Int, active: Boolean = false, onClick: () -> Unit) {
                                 Box(
                                     Modifier
                                         .size(44.dp)
                                         .liquidPress(subtle = true)
                                         .clip(CircleShape)
-                                        .background(if (active) Color(0xFF007AFF) else Color.White.copy(alpha = 0.16f))
+                                        .background(if (active) tools.accent else tools.chipBg)
                                         .cornerGlints(CircleShape, if (active) 0.9f else 0.5f)
                                         .clickable {
                                             haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
@@ -2711,16 +2676,14 @@ private fun LockCustomizeStage(
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(21.dp))
+                                    Icon(icon, stringResource(label), tint = if (active) tools.onAccent else tools.ink, modifier = Modifier.size(21.dp))
                                 }
                             }
-                            GlassToolBtn(Icons.Rounded.PhotoLibrary) { openPhoto() }
-                            GlassToolBtn(Icons.Rounded.Contrast, active = draft.useAccent) {
-                                draft = draft.copy(useAccent = !draft.useAccent)
-                            }
-                            GlassToolBtn(Icons.Rounded.Schedule) { editingClock = true }
-                            GlassToolBtn(Icons.Rounded.AddCircle) { editingWidgets = true }
-                            GlassToolBtn(Icons.Rounded.Fingerprint) { editingFingerprint = true }
+                            GlassToolBtn(Icons.Rounded.PhotoLibrary, R.string.lock_wallpaper_pick) { openPhoto() }
+                            GlassToolBtn(Icons.Rounded.Palette, R.string.clock_color, active = draft.useAccent || draft.clockColor != 0) { editingColor = true }
+                            GlassToolBtn(Icons.Rounded.Schedule, R.string.lock_clock_face) { editingClock = true }
+                            GlassToolBtn(Icons.Rounded.AddCircle, R.string.lock_widgets) { editingWidgets = true }
+                            if (draft.unlockStyle.hasButton) GlassToolBtn(Icons.Rounded.Fingerprint, R.string.lock_fp_size) { editingFingerprint = true }
                         }
                     }
 
@@ -2799,6 +2762,19 @@ private fun LockCustomizeStage(
                 fadeOut(tween(150)) + slideOutVertically(tween(150)) { it / 2 }
             } else {
                 fadeOut(motion.fastEffectsSpec()) + slideOutVertically(motion.fastSpatialSpec()) { it }
+            }
+
+            AnimatedVisibility(
+                visible = editingColor,
+                enter = sheetEnter,
+                exit = sheetExit,
+                modifier = Modifier.fillMaxSize().zIndex(4f),
+            ) {
+                LockEditorSheetShell(title = stringResource(R.string.clock_color), onDismiss = { editingColor = false }) { style ->
+                    com.example.expressivelauncher.ui.settings.ClockColorControls(
+                        draft, style.ink, style.accent, showTitle = false,
+                    ) { draft = it }
+                }
             }
 
             // ---------- Слой 4: Шторка выбора угловой кнопки ----------
@@ -2908,11 +2884,7 @@ private fun EditableShortcutSlot(
                 Box(
                     Modifier
                         .size(if (theme.lite) 58.dp else 62.dp)
-                        .m3LockSurface(
-                            shape = slotShape,
-                            containerColor = cs.surfaceContainerHigh,
-                            blurAlpha = 0.86f,
-                        )
+                        .m3LockSurface(slotShape)
                         .border(1.dp, cs.outlineVariant, slotShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -2989,11 +2961,11 @@ private fun rememberLockSheetStyle(): LockSheetStyle {
         theme.glass -> LockSheetStyle(
             ink = Color(0xFF1C1C1E),
             mutedInk = Color(0xFF1C1C1E).copy(alpha = 0.65f),
-            accent = Color(0xFF007AFF),
+            accent = Color(0xFF0067D9),
             onAccent = Color.White,
             chipBg = Color.Black.copy(alpha = 0.06f),
             closeBg = Color.Black.copy(alpha = 0.08f),
-            rowSelectedBg = Color(0xFF007AFF).copy(alpha = 0.12f),
+            rowSelectedBg = Color(0xFF0067D9).copy(alpha = 0.12f),
             itemShape = RoundedCornerShape(20.dp),
             chipShape = CircleShape,
             isGlass = true,
@@ -3035,9 +3007,13 @@ private fun LockEditorSheetShell(
     val theme = LocalThemeSpec.current
     val cs = MaterialTheme.colorScheme
     val style = rememberLockSheetStyle()
+    BackHandler(onBack = onDismiss)
+    val drag = rememberSheetDrag(onDismiss)
+    val sheetLimit = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * .62f
     Box(
         Modifier
             .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.statusBars)
             .then(if (!theme.glass) Modifier.background(cs.scrim.copy(alpha = 0.32f)) else Modifier)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onDismiss() },
         contentAlignment = Alignment.BottomCenter,
@@ -3056,7 +3032,7 @@ private fun LockEditorSheetShell(
             ) {
                 if (!theme.glass) {
                     // Стандартный M3 Expressive Drag Handle
-                    Box(Modifier.fillMaxWidth().padding(bottom = 4.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().then(drag.handle).padding(bottom = 8.dp), contentAlignment = Alignment.Center) {
                         Box(
                             Modifier
                                 .width(32.dp)
@@ -3066,9 +3042,10 @@ private fun LockEditorSheetShell(
                         )
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().then(drag.handle), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         title,
+                        modifier = Modifier.weight(1f),
                         color = style.ink,
                         style = if (theme.glass) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLargeEmphasized,
                         fontWeight = if (theme.glass) FontWeight.Bold else null,
@@ -3095,7 +3072,10 @@ private fun LockEditorSheetShell(
                         }
                     }
                 }
-                content(style)
+                Column(
+                    Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(spacing),
+                ) { content(style) }
             }
         }
         if (theme.glass) {
@@ -3107,7 +3087,8 @@ private fun LockEditorSheetShell(
                 tintAlphaOverride = 0.88f,
                 shadow = true,
                 contentColor = style.ink,
-                modifier = Modifier
+                modifier = drag.panel
+                    .heightIn(max = sheetLimit)
                     .fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.navigationBars)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -3122,7 +3103,7 @@ private fun LockEditorSheetShell(
                 color = cs.surfaceContainerLow,
                 contentColor = cs.onSurface,
                 shadowElevation = 6.dp,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = drag.panel.fillMaxWidth().heightIn(max = sheetLimit),
             ) {
                 Box(Modifier.windowInsetsPadding(WindowInsets.navigationBars)) { body() }
             }
@@ -3248,6 +3229,7 @@ private fun LockClockCustomizeOverlay(
                 }
             }
         }
+        com.example.expressivelauncher.ui.settings.ClockColorControls(draft, style.ink, style.accent, onChange = onUpdate)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(R.string.lock_clock_depth), color = style.ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
@@ -3462,15 +3444,11 @@ private fun EditorTopPill(text: String, emphasized: Boolean = false, onClick: ()
     LiquidSurface(
         shape = CircleShape,
         color = when {
-            emphasized -> Color(0xFF007AFF)
+            emphasized -> Color(0xFF0067D9)
             light -> Color.White
             else -> Color(0xFF1C1E26)
         },
-        alpha = when {
-            emphasized -> 0.90f
-            light -> 0.94f
-            else -> 0.52f
-        },
+        tintAlphaOverride = if (emphasized) 0.96f else 0.78f,
         frosted = true,
         shadow = false,
         blockTouches = false,
@@ -3490,14 +3468,6 @@ private fun EditorTopPill(text: String, emphasized: Boolean = false, onClick: ()
     }
 }
 
-/**
- * Максимально плавная 120 FPS стопка уведомлений iOS 26 Liquid Glass:
- * - НИКАКОГО `Modifier.offset` и НИКАКОГО `onGloballyPositioned` во время анимации —
- *   100% трансформаций идут строго на GPU в `graphicsLayer` (`translationY`, `scale`, `alpha`);
- * - Строго монотонное веерное раскрытие снизу вверх: карточки никогда не пересекают друг друга и не мигают;
- * - Карточки рисуются быстрым однопроходным `NOTIF_LIQUID_AGSL` с настоящим преломлением ЧЁТКИХ обоев и адаптивным цветом текста!
- */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun LockNotificationVisibility(visible: Boolean, content: @Composable () -> Unit) {
     AnimatedVisibility(
@@ -3529,7 +3499,12 @@ private fun LockNotificationStack(
     val collapsedSwipeX = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(expanded) {
+    // LazyColumn сохраняет позицию по ключу. При новом уведомлении прежняя первая
+    // карточка уходит под стопку и становится прозрачной. В свёрнутом виде показываем только верхнюю.
+    val progress by rememberUpdatedState(expandProgress)
+    val revealing by remember { derivedStateOf { progress() > 0f } }
+    val visibleItems = if (expanded || revealing) notifications else listOf(notifications.first())
+    LaunchedEffect(expanded, notifications.first().key) {
         if (!expanded && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
             listState.scrollToItem(0)
         }
@@ -3635,6 +3610,7 @@ private fun LockNotificationStack(
     LazyColumn(
         state = listState,
         userScrollEnabled = expanded,
+        contentPadding = PaddingValues(bottom = if (expanded || revealing) 0.dp else peekStep * peekCount),
         modifier = Modifier
             .fillMaxWidth()
             .clipToBounds()
@@ -3681,7 +3657,7 @@ private fun LockNotificationStack(
             .nestedScroll(nested),
         verticalArrangement = Arrangement.spacedBy(if (theme.glass) 10.dp else if (theme.lite) 8.dp else 5.dp),
     ) {
-        itemsIndexed(notifications, key = { _, item -> item.key }) { index, item ->
+        itemsIndexed(visibleItems, key = { _, item -> item.key }) { index, item ->
             val isFront = index == 0
             // Плавный морфинг скруглений синхронно с раскрытием стопки (никаких резких скачков граней!)
             val morphP by remember { derivedStateOf { expandProgress().coerceIn(0f, 1f) } }
@@ -3741,7 +3717,7 @@ private fun LockNotificationStack(
                                         alpha = (1f - expandProgress() * 4f).coerceIn(0f, 1f) *
                                             if (layer == 1) 0.8f else 0.45f
                                     }
-                                    .m3LockSurface(shape = cardShape, containerColor = cs.surfaceContainerHigh, blurAlpha = 0.72f),
+                                    .m3LockSurface(shape = cardShape, containerColor = cs.surfaceContainerHigh, blurAlpha = 0.57f),
                             )
                         }
                     }
@@ -3769,11 +3745,6 @@ private fun LockNotificationStack(
     }
 }
 
-/**
- * Настоящая 120 FPS карточка уведомления Liquid Glass:
- * однопроходный GPU-шейдер `NOTIF_LIQUID_AGSL` с преломлением ЧЁТКИХ обоев, линзовой кромкой,
- * хроматическим бликом и адаптивными цветами в гармонии с Liquid Glass.
- */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun LockNotificationCard(
@@ -3820,7 +3791,7 @@ private fun LockNotificationCard(
     }
 
     val darkGlass = theme.glass && com.example.expressivelauncher.ui.theme.isDarkFor(LocalSettings.current)
-    val lightGlass = lightWall && !darkGlass
+    val lightGlass = theme.glass && !darkGlass
     val ink = when {
         theme.glass -> if (lightGlass) Color(0xFF14151A) else Color.White
         else -> cs.onSurface
@@ -3933,11 +3904,7 @@ private fun LockNotificationCard(
     if (!theme.glass) {
         // Material 3 Expressive / Lite: при включённом размытии — реальное матовое размытие обоев под карточкой; без него — чистая тональная поверхность
         Box(
-            cardModifier.m3LockSurface(
-                shape = cardShape,
-                containerColor = cs.surfaceContainerHigh,
-                blurAlpha = 0.72f,
-            ),
+            cardModifier.m3LockSurface(cardShape),
         ) {
             CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides cs.onSurface) {
                 cardBody()
@@ -3946,11 +3913,14 @@ private fun LockNotificationCard(
         return
     }
 
-    val glassTint = when {
-        darkGlass -> LiquidDarkMenuColor.copy(alpha = if (lightWall) 0.60f else 0.38f)
-        lightGlass -> Color.White.copy(alpha = 0.28f)
-        else -> Color.White.copy(alpha = 0.16f)
+    val fluidity = LocalSettings.current.glassFluidity
+    val opacity = when {
+        darkGlass && lightWall -> 0.64f
+        darkGlass -> 0.43f
+        lightWall -> 0.35f
+        else -> 0.66f
     }
+    val glassTint = (if (darkGlass) LiquidDarkMenuColor else Color.White).copy(alpha = opacity)
     Box(
         modifier = cardModifier
             .onGloballyPositioned { coords ->
@@ -4004,7 +3974,7 @@ private fun LockNotificationCard(
                             }
                             if (progress != lastProgress) {
                                 lastProgress = progress
-                            val bend = (12f - 3f * progress).dp.toPx().coerceAtMost(size.height * 0.3f)
+                                val bend = ((16f - 4f * progress) * fluidity).dp.toPx().coerceAtMost(size.height * 0.57f)
                                 liquidShader.setFloatUniform("bendPx", bend)
                             }
                             c.drawRoundRect(rect, r, r, liquidPaint)
@@ -4026,8 +3996,10 @@ private fun LockNotificationCard(
 private fun rememberLockTilt(active: Boolean): State<Offset> {
     val context = LocalContext.current
     val state = remember { mutableStateOf(Offset.Zero) }
-    androidx.compose.runtime.DisposableEffect(context, active) {
-        if (!active) {
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val trackTilt = active && lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    androidx.compose.runtime.DisposableEffect(context, trackTilt) {
+        if (!trackTilt) {
             state.value = Offset.Zero
             return@DisposableEffect onDispose {}
         }
@@ -4054,7 +4026,7 @@ private fun rememberLockTilt(active: Boolean): State<Offset> {
                 baseY = (baseY ?: gy) + (gy - (baseY ?: gy)) * 0.008f
                 sx += (tx - sx) * 0.16f
                 sy += (ty - sy) * 0.16f
-                if (abs(sx - state.value.x) > 0.003f || abs(sy - state.value.y) > 0.003f) {
+                if (abs(sx - state.value.x) > 0.008f || abs(sy - state.value.y) > 0.008f) {
                     state.value = Offset(sx, sy)
                 }
             }
@@ -4080,11 +4052,12 @@ private class ClockRenderCache {
     var density: Float = -1f
     var tintArgb: Int = 0
     var secondaryTintArgb: Int = 0
-    var useAccent: Boolean = false
     var glass: Boolean = false
     var lensRef: Any? = null
     var path: Path = Path()
     var secondaryPath: Path? = null
+    var glassPath: Path? = null
+    var compactGlassPath: Path? = null
     var compactPath: Path? = null
     var compactSecondaryPath: Path? = null
     var isEmpty: Boolean = true
@@ -4108,6 +4081,56 @@ private data class ClockPaths(
 }
 
 @Composable
+private fun ClockEditTarget(bounds: Rect, outline: Color, onClick: () -> Unit) {
+    val density = LocalDensity.current
+    val shape = RoundedCornerShape(18.dp)
+    val label = stringResource(R.string.lock_clock_face)
+    Box(
+        Modifier
+            .absoluteOffset { IntOffset(bounds.left.roundToInt() - 3.dp.roundToPx(), bounds.top.roundToInt() - 3.dp.roundToPx()) }
+            .size(with(density) { bounds.width.toDp() + 6.dp }, with(density) { bounds.height.toDp() + 6.dp })
+            .clip(shape).border(1.dp, outline, shape)
+            .clickable(onClickLabel = label, onClick = onClick),
+    )
+}
+
+private fun Modifier.clockResizeHandle(bounds: Rect, target: Dp): Modifier = absoluteOffset {
+    val inset = (target - 9.dp).toPx()
+    IntOffset((bounds.right - inset).roundToInt(), (bounds.bottom - inset).roundToInt())
+}
+
+private class ClockBackdrop(private val bitmap: Bitmap) {
+    private val matrix = Matrix()
+    private val wallpaperShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        shader = wallpaperShader
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    fun prepare(
+        clock: LayoutCoordinates?,
+        wall: LayoutCoordinates?,
+        offset: Offset,
+        scaleX: Float,
+        scaleY: Float,
+        stroke: Float,
+        opacity: Int,
+    ): Paint? {
+        if (clock == null || !clock.isAttached || wall == null || !wall.isAttached) return null
+        val origin = wall.localPositionOf(clock, offset)
+        setCropWallMatrix(matrix, bitmap.width, bitmap.height, wall.size.width, wall.size.height)
+        matrix.postTranslate(-origin.x, -origin.y)
+        matrix.postScale(1f / scaleX, 1f / scaleY)
+        wallpaperShader.setLocalMatrix(matrix)
+        paint.style = if (stroke > 0f) Paint.Style.STROKE else Paint.Style.FILL
+        paint.strokeWidth = stroke
+        paint.alpha = opacity
+        return paint
+    }
+}
+
+@Composable
 private fun LockClockDisplay(
     time: String,
     options: LockScreenOptions,
@@ -4118,20 +4141,22 @@ private fun LockClockDisplay(
     wallpaper: ImageBitmap? = null,
     wallpaperLayout: State<LayoutCoordinates?>? = null,
     lightWall: Boolean = false,
+    heightLimitDp: Float = Float.MAX_VALUE,
     modifier: Modifier = Modifier,
     compressProgress: () -> Float = { 0f },
     tilt: () -> Offset = { Offset.Zero },
+    onGlyphBounds: ((Rect?) -> Unit)? = null,
 ) {
     val theme = LocalThemeSpec.current
     val cs = MaterialTheme.colorScheme
     val clockContext = LocalContext.current
     val tall = options.face == LockClockFace.LIQUID
-    val glass = theme.glass && (tall || options.face == LockClockFace.SOFT)
+    val glass = theme.glass && options.face != LockClockFace.OUTLINE
     val pixelStyle = !theme.glass
     val isPixelFace = options.face.usesPixelGlyphs
     val stacked = options.face == LockClockFace.STACKED && maxHeightDp >= 240f
     val widthSetting = options.width.coerceIn(0.6f, 1.2f)
-    val fullHeightDp = computeLockClockHeightDp(options, compact, maxWidthDp, maxHeightDp)
+    val fullHeightDp = computeLockClockHeightDp(options, compact, maxWidthDp, maxHeightDp).coerceAtMost(heightLimitDp)
     val compressedHeightDp = computeCompressedClockHeightDp(options, compact, fullHeightDp)
     val primaryColor = cs.primary
     val tertiaryColor = cs.tertiary
@@ -4164,12 +4189,15 @@ private fun LockClockDisplay(
         }
     }
     val tint = when {
+        options.clockColor != 0 -> Color(options.clockColor)
+        glass && lightWall -> if (options.useAccent) expressivePair.first else Color(0xFF171417)
         glass -> if (options.useAccent) lerp(accent, Color.White, 0.22f) else Color.White
         pixelStyle -> expressivePair.first
+        lightWall -> if (options.useAccent) expressivePair.first else Color(0xFF171417)
         else -> if (options.useAccent) accent else if (lightWall) Color(0xFF1B1B1F) else Color.White
     }
     val secondaryTint = when {
-        glass -> tint
+        glass || options.clockColor != 0 -> tint
         pixelStyle && options.face == LockClockFace.BOLD -> expressivePair.second
         else -> tint
     }
@@ -4182,6 +4210,15 @@ private fun LockClockDisplay(
         if (lens != null && tall && wallpaper != null && Build.VERSION.SDK_INT >= 33)
             LockClockGlass(wallpaper.asAndroidBitmap())
         else null
+    }
+    val clockBlur = if (theme.accentChrome && !LocalFx.current.lite && wallpaperLayout != null) options.clockBlur else 0f
+    val blurredDigits by produceState<Bitmap?>(null, wallpaper, clockBlur) {
+        value = if (clockBlur > 0f && wallpaper != null) {
+            withContext(Dispatchers.Default) { blurLockBitmap(wallpaper.asAndroidBitmap(), 0.3f + clockBlur * 1.55f) }
+        } else null
+    }
+    val clockBackdrop = remember(blurredDigits, clockBlur > 0f) {
+        blurredDigits?.takeIf { clockBlur > 0f }?.let(::ClockBackdrop)
     }
     val renderCache = remember { ClockRenderCache() }
 
@@ -4212,6 +4249,8 @@ private fun LockClockDisplay(
                     renderCache.glass != glass
                 if (paintChanged) {
                     renderCache.glowStrength = 0f
+                    renderCache.tintArgb = tintArgb
+                    renderCache.secondaryTintArgb = secArgb
                     renderCache.accentArgb = accArgb
                     renderCache.shadowPaint = if (glass) null else Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = Color.Black.copy(alpha = if (lightWall) 0.10f else 0.22f).toArgb()
@@ -4245,9 +4284,6 @@ private fun LockClockDisplay(
                     renderCache.thickness != clockThickness ||
                     renderCache.roundness != options.roundness ||
                     renderCache.density != density ||
-                    renderCache.tintArgb != tintArgb ||
-                    renderCache.secondaryTintArgb != secArgb ||
-                    renderCache.useAccent != options.useAccent ||
                     renderCache.glass != glass ||
                     renderCache.lensRef !== lens
                 if (geomChanged) {
@@ -4262,9 +4298,6 @@ private fun LockClockDisplay(
                     renderCache.thickness = clockThickness
                     renderCache.roundness = options.roundness
                     renderCache.density = density
-                    renderCache.tintArgb = tintArgb
-                    renderCache.secondaryTintArgb = secArgb
-                    renderCache.useAccent = options.useAccent
                     renderCache.glass = glass
                     renderCache.lensRef = lens
 
@@ -4326,15 +4359,22 @@ private fun LockClockDisplay(
                     renderCache.secondaryPath = builtFull.secondary
                     renderCache.compactPath = builtCompact?.primary
                     renderCache.compactSecondaryPath = builtCompact?.secondary
+                    onGlyphBounds?.invoke(if (bounds.isEmpty) null else Rect(bounds.left, bounds.top, bounds.right, bounds.bottom))
                     renderCache.isEmpty = bounds.isEmpty
                     renderCache.glyphHeightPx = bounds.height()
                     renderCache.glyphCenterY = bounds.centerY()
                     if (!bounds.isEmpty && Build.VERSION.SDK_INT >= 33) {
-                        lens?.updateGeometry(combined, tint, options.useAccent, density)
-                        builtCompact?.let { compactLens?.updateGeometry(it.primary, tint, options.useAccent, density) }
+                        renderCache.glassPath = combined
+                        renderCache.compactGlassPath = if (compactLens != null) builtCompact?.combined() else null
+                        lens?.updateGeometry(combined, density)
+                        renderCache.compactGlassPath?.let { compactLens?.updateGeometry(it, density) }
                     }
                 }
                 if (renderCache.isEmpty) return@drawBehind
+                if (Build.VERSION.SDK_INT >= 33) {
+                    lens?.setTint(tint, options.clockOpacity)
+                    compactLens?.setTint(tint, options.clockOpacity)
+                }
                 val liveTilt = tilt()
                 val progress = compressProgress().coerceIn(0f, 1f)
                 drawIntoCanvas { canvas ->
@@ -4347,8 +4387,22 @@ private fun LockClockDisplay(
                     fun drawClockSet(path1: Path, path2: Path?, alphaFrac: Float, scaleX: Float = 1f, scaleY: Float = 1f, offsetX: Float = 0f, offsetY: Float = 0f) {
                         if (alphaFrac <= 0.004f) return
                         val aInt = (alphaFrac.coerceIn(0f, 1f) * 255f).roundToInt()
-                        if (options.face == LockClockFace.OUTLINE) {
-                            renderCache.rimPaint.alpha = aInt
+                        val outline = options.face == LockClockFace.OUTLINE
+                        val backdropPaint = clockBackdrop?.prepare(
+                            clockLayout.value, wallpaperLayout?.value, Offset(offsetX, offsetY), scaleX, scaleY,
+                            if (outline) renderCache.rimPaint.strokeWidth else 0f, aInt,
+                        )
+                        val inkAlpha = if (backdropPaint != null) 0.74f - clockBlur * 0.19f else 0.98f
+                        if (outline) {
+                            if (backdropPaint != null) {
+                                native.drawPath(path1, backdropPaint)
+                                if (path2 != null) native.drawPath(path2, backdropPaint)
+                            }
+                            renderCache.rimPaint.alpha = when {
+                                theme.glass -> (aInt * (0.22f + 0.78f * options.clockOpacity)).roundToInt()
+                                backdropPaint != null -> (aInt * inkAlpha).roundToInt()
+                                else -> aInt
+                            }
                             native.drawPath(path1, renderCache.rimPaint)
                             if (path2 != null) native.drawPath(path2, renderCache.rimPaint)
                         } else {
@@ -4360,12 +4414,11 @@ private fun LockClockDisplay(
                                 if (path2 != null) native.drawPath(path2, sh)
                                 native.restore()
                             }
-                            val combinedPath = if (path2 != null) Path(path1).apply { addPath(path2) } else path1
                             val clockLens = if (path1 === cp1) compactLens else lens
                             val refracted = Build.VERSION.SDK_INT >= 33 &&
                                 clockLens?.draw(
                                     native,
-                                    combinedPath,
+                                    (if (path1 === cp1) renderCache.compactGlassPath else renderCache.glassPath) ?: path1,
                                     clockLayout.value,
                                     wallpaperLayout?.value,
                                     liveTilt,
@@ -4373,8 +4426,13 @@ private fun LockClockDisplay(
                                     alpha = alphaFrac,
                                 ) == true
                             if (!refracted) {
-                                renderCache.fillPaint.alpha = ((if (glass) 0.82f else 0.98f) * alphaFrac * 255f).roundToInt()
-                                renderCache.secondaryFillPaint.alpha = ((if (glass) 0.82f else 0.98f) * alphaFrac * 255f).roundToInt()
+                                if (backdropPaint != null) {
+                                    native.drawPath(path1, backdropPaint)
+                                    if (path2 != null) native.drawPath(path2, backdropPaint)
+                                }
+                                val alpha = ((if (glass) 0.22f + 0.78f * options.clockOpacity else inkAlpha) * aInt).roundToInt()
+                                renderCache.fillPaint.alpha = alpha
+                                renderCache.secondaryFillPaint.alpha = alpha
                                 native.drawPath(path1, renderCache.fillPaint)
                                 if (path2 != null) native.drawPath(path2, renderCache.secondaryFillPaint)
                             }
@@ -4596,11 +4654,16 @@ private fun LockUnlockControl(
                 },
                 enabled = interactive || compact,
                 shapes = ButtonDefaults.shapes(),
+                colors = if (theme.accentChrome) ButtonDefaults.filledTonalButtonColors(
+                    containerColor = Color.Transparent,
+                    contentColor = cs.onSurface,
+                    disabledContainerColor = Color.Transparent,
+                ) else ButtonDefaults.filledTonalButtonColors(),
                 contentPadding = PaddingValues(
                     horizontal = if (compact) 18.dp else (28f * s).dp,
                     vertical = if (compact) 8.dp else (12f * s).dp,
                 ),
-                modifier = modifier,
+                modifier = if (theme.accentChrome) modifier.m3LockSurface(CircleShape) else modifier,
             ) {
                 Text(
                     stringResource(R.string.lock_unlock),
@@ -4611,8 +4674,8 @@ private fun LockUnlockControl(
         }
         LiquidSurface(
             shape = CircleShape,
-            color = Color.White,
-            alpha = 0.24f,
+            clearTint = Color(0xFF16161A),
+            tintAlphaOverride = 0.46f,
             frosted = false,
             shadow = true,
             blockTouches = false,
@@ -4676,11 +4739,7 @@ private fun LockUnlockControl(
                     scaleY = pressScale
                 }
                 .then(
-                    if (showShape) Modifier.m3LockSurface(
-                        shape = shape,
-                        containerColor = Color(0xFF1F2124),
-                        blurAlpha = 0.62f,
-                    ) else Modifier.clip(CircleShape)
+                    if (showShape) Modifier.m3LockSurface(shape) else Modifier.clip(CircleShape)
                 )
                 .then(
                     if (interactive) Modifier.clickable(
@@ -4696,7 +4755,7 @@ private fun LockUnlockControl(
             Icon(
                 if (isFp) Icons.Rounded.Fingerprint else Icons.Rounded.Lock,
                 contentDescription = stringResource(if (isFp) R.string.lock_system_authenticate else R.string.lock_unlock),
-                tint = Color.White.copy(alpha = 0.95f),
+                tint = if (showShape) MaterialTheme.colorScheme.onSurface else Color.White,
                 modifier = Modifier.size(iconSize),
             )
         }
@@ -4705,7 +4764,8 @@ private fun LockUnlockControl(
     LiquidSurface(
         shape = CircleShape,
         color = Color.White,
-        alpha = if (isFp) 0.14f else 0.22f,
+        clearTint = Color(0xFF16161A),
+        tintAlphaOverride = if (showShape) 0.36f else 0f,
         frosted = false,
         shadow = true,
         blockTouches = false,
@@ -4713,7 +4773,7 @@ private fun LockUnlockControl(
             .size(padSize)
             .liquidPress(interactive)
             .clip(CircleShape)
-            .border(1.dp, Color.White.copy(alpha = if (isFp) 0.28f else 0.35f), CircleShape)
+            .then(if (showShape) Modifier.border(0.5.dp, Color.White.copy(alpha = 0.25f), CircleShape) else Modifier)
             .then(
                 if (interactive) Modifier.clickable {
                     haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
@@ -4732,6 +4792,9 @@ private fun LockUnlockControl(
     }
 }
 
+private fun lockShortcutSize(compact: Boolean, glass: Boolean): Dp =
+    if (compact) 40.dp else if (glass) 62.dp else 58.dp
+
 /**
  * Крупная круглая кнопка быстрого действия на экране блокировки (62dp, иконка 26dp).
  * В Material 3 Expressive — тональная кнопка с морфингом формы (круг -> скруглённый квадрат) при активации/нажатии.
@@ -4745,7 +4808,7 @@ private fun LockGlassQuickButton(
     onClick: () -> Unit,
 ) {
     val theme = LocalThemeSpec.current
-    val size = if (compact) 40.dp else if (theme.glass) 62.dp else 58.dp
+    val size = lockShortcutSize(compact, theme.glass)
     if (!theme.glass) {
         val cs = MaterialTheme.colorScheme
         val motion = MaterialTheme.motionScheme
@@ -4766,18 +4829,16 @@ private fun LockGlassQuickButton(
             label = "m3QuickMorph",
         )
         val shape = RoundedCornerShape(percent = cornerPct.roundToInt())
-        // Удобные крупные кнопки 58dp с реальным размытием обоев (m3LockSurface); при активации фонарика — акцент
-        val bg = if (active) cs.primary else Color(0xFF181A1D)
-        val fg = if (active) cs.onPrimary else Color.White.copy(alpha = 0.94f)
+        val fg = when {
+            !active -> cs.onSurface
+            theme.accentChrome -> cs.primary
+            else -> cs.onPrimary
+        }
         Box(
             modifier = Modifier
-                .size(size)
+                .requiredSize(size)
                 .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                .m3LockSurface(
-                    shape = shape,
-                    containerColor = bg,
-                    blurAlpha = if (active) 1f else 0.62f,
-                )
+                .m3LockSurface(shape, if (active && !theme.accentChrome) cs.primary else cs.surfaceContainerHigh)
                 .clickable(
                     interactionSource = pressSource,
                     indication = ripple(),
@@ -4793,7 +4854,8 @@ private fun LockGlassQuickButton(
     LiquidSurface(
         shape = CircleShape,
         color = Color.White,
-        alpha = if (active) 0.92f else 0.24f,
+        clearTint = Color(0xFF16161A),
+        tintAlphaOverride = if (active) 0.95f else 0.36f,
         frosted = active,
         shadow = true,
         blockTouches = false,

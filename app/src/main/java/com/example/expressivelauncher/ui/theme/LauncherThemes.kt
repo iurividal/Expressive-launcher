@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.expressivelauncher.R
+import com.example.expressivelauncher.data.HomeOpenAnim
 import com.example.expressivelauncher.data.LauncherStyle
 import com.example.expressivelauncher.data.MotionStyle
 import com.example.expressivelauncher.data.PageTransition
@@ -89,6 +90,7 @@ data class ThemeSpec(
                 motion = MotionStyle.STANDARD,
                 animBounce = 0f,
                 wakeWave = false,
+                homeOpenAnim = HomeOpenAnim.OFF,
                 pageTransition = PageTransition.SLIDE,
                 // Как стоковый Pixel: значки дока прямо на обоях, без панели; под ними отдельная сплошная
                 // строка поиска. Все поверхности непрозрачные, скругление умеренное и одинаковое
@@ -103,7 +105,7 @@ data class ThemeSpec(
             )
         }
         // «Убрать анимации» в системе: всё, что можно, происходит сразу
-        return if (animatorsOn) themed else themed.copy(launchAnimation = false, wakeWave = false, pageTransition = PageTransition.SLIDE)
+        return if (animatorsOn) themed else themed.copy(launchAnimation = false, wakeWave = false, homeOpenAnim = HomeOpenAnim.OFF, pageTransition = PageTransition.SLIDE)
     }
 }
 

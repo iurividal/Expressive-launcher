@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -43,14 +44,19 @@ import androidx.graphics.shapes.RoundedPolygon
 import androidx.graphics.shapes.rectangle
 import androidx.graphics.shapes.toPath
 import com.example.expressivelauncher.data.IconShape
+import com.example.expressivelauncher.data.LaunchAnimStyle
+import com.example.expressivelauncher.data.LaunchCornerPreset
 import com.example.expressivelauncher.ui.Fx
 import com.example.expressivelauncher.ui.LocalHostView
 import com.example.expressivelauncher.ui.components.IconLook
 import com.example.expressivelauncher.ui.theme.tunedDamping
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -174,7 +180,10 @@ class LaunchFlight internal constructor(
     /** Цвет плитки: им залита карточка, пока она не превратилась в окно приложения. */
     internal val tileColor: Color? = null,
 ) {
-    internal val anim = Animatable(0f, visibilityThreshold = 0.0005f)
+    internal val anim = Animatable(0f, visibilityThreshold = 0.0005f).apply {
+        // Жёсткий предохранитель от «разлёта» пружины при быстрых многократных тапах/разворотах
+        updateBounds(lowerBound = -0.06f, upperBound = 1.06f)
+    }
     val progress: Float get() = anim.value
     var phase by mutableStateOf(LaunchPhase.Opening)
         internal set
@@ -183,6 +192,7 @@ class LaunchFlight internal constructor(
     internal var lastAnchor = from
     internal var lastVisibility = 1f
     internal var job: Job? = null
+    internal var animToken: Int = 0
     /** Приложение ещё предстоит запустить на этом открытии: запуск ждёт, пока карточка почти заполнит экран. */
     internal var needsLaunch = true
 }
@@ -220,9 +230,15 @@ class LaunchPortal(private val scope: CoroutineScope) {
     /** Актуальная позиция значка источника; null — значок не виден. Стол обновляет её на каждой композиции. */
     var locate: (LaunchSource, Rect) -> LaunchAnchor? = { _, _ -> null }
     var specs: LaunchSpecs = defaultSpecs()
+    var animStyle: LaunchAnimStyle = LaunchAnimStyle.EXPRESSIVE
+    var cornerPreset: LaunchCornerPreset = LaunchCornerPreset.DEFAULT
 
-    /** Значок стола скрыт, пока из него выросло окно или окно в него возвращается. */
-    fun conceals(itemId: String): Boolean = current.hides(itemId) || away.any { it.hides(itemId) }
+    /** The real icon takes over as the returning window reaches its cell. */
+    fun iconAlpha(itemId: String): Float {
+        val flight = current?.takeIf { it.hides(itemId) } ?: away.firstOrNull { it.hides(itemId) } ?: return 1f
+        return if (flight.phase == LaunchPhase.Closing && !flight.fade)
+            1f - smooth(0f, 0.12f, flight.progress) else 0f
+    }
 
     /** Миниатюра большой папки скрыта, пока из неё выросло окно или оно возвращается в неё. */
     fun concealsFolderApp(folderId: String, appKey: String): Boolean =
@@ -326,6 +342,17 @@ class LaunchPortal(private val scope: CoroutineScope) {
         away.toList().forEach(::finish)
     }
 
+    private var lastLaunchKey: String = ""
+    private var lastLaunchAtMs: Long = 0L
+
+    private fun tryLaunch(f: LaunchFlight): Boolean {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (f.appKey == lastLaunchKey && now - lastLaunchAtMs < 180L) return true
+        lastLaunchKey = f.appKey
+        lastLaunchAtMs = now
+        return f.launch()
+    }
+
     private fun runOpen(f: LaunchFlight, pauses: () -> Int) {
         f.phase = LaunchPhase.Opening
         // Каждое открытие запускает приложение заново: после «Домой» оно в фоне, его нужно вернуть
@@ -337,7 +364,7 @@ class LaunchPortal(private val scope: CoroutineScope) {
             ) {
                 f.needsLaunch = false
                 // Не запустилось — карточка сворачивается обратно. Через диспетчер: не перезапускаем пружину из её же кадра
-                if (!f.launch()) scope.launch { if (current === f) close() }
+                if (!tryLaunch(f)) scope.launch { if (current === f) close() }
             }
         }
         animate(f, 1f, specs.open, onFrame) {
@@ -345,7 +372,7 @@ class LaunchPortal(private val scope: CoroutineScope) {
             // Страховка: если пружина завершилась на редком кадре, минуя onFrame >= LAUNCH_AT, всё равно запускаем приложение
             if (f.needsLaunch && !hidden && pauses() == f.pauseMark) {
                 f.needsLaunch = false
-                if (!f.launch()) {
+                if (!tryLaunch(f)) {
                     close()
                     return@animate
                 }
@@ -359,7 +386,7 @@ class LaunchPortal(private val scope: CoroutineScope) {
 
     private fun startClosing(f: LaunchFlight, spec: AnimationSpec<Float>, keepFree: Boolean) {
         // Цель меняем, только когда окно почти на весь экран: на середине пути смена цели дала бы скачок
-        if (f.anim.value >= RETARGET_FROM) {
+        if (f.anim.value >= RETARGET_FROM || !f.needsLaunch && f.phase == LaunchPhase.Open) {
             val anchor = locate(f.source, f.from)?.takeIf { keepFree || f.source !is LaunchSource.Free }
             if (anchor == null) {
                 f.mode = AnchorMode.CENTER
@@ -374,14 +401,20 @@ class LaunchPortal(private val scope: CoroutineScope) {
         animate(f, 0f, spec) { finish(f) }
     }
 
-    /** Окно A досворачивается быстрой пружиной, пока открывается B; каждое уходящее окно доводится до конца. */
+    /** Окно A досворачивается быстрой пружиной, пока открывается B; держим не больше 2 уходящих окон. */
     private fun sendAway(f: LaunchFlight) {
         if (current === f) current = null
-        away.add(f)
+        f.needsLaunch = false
+        while (away.size >= 2) {
+            finish(away.first())
+        }
+        if (f !in away) away.add(f)
         startClosing(f, specs.away, keepFree = true)
     }
 
     private fun finish(f: LaunchFlight) {
+        f.animToken++
+        f.needsLaunch = false
         f.job?.cancel()
         f.job = null
         f.phase = LaunchPhase.Idle
@@ -390,8 +423,8 @@ class LaunchPortal(private val scope: CoroutineScope) {
     }
 
     /**
-     * Единственное место, где запускается пружина. Скорость берём до отмены прошлой анимации:
-     * отменённый Animatable обнуляет её, и разворот начинался бы с места, а не с текущего движения.
+     * Единственное место, где запускается пружина. Скорость берём до отмены прошлой анимации
+     * и ограничиваем, чтобы при быстрых многократных тапах пружина не «разгонялась» до безумия.
      */
     private fun animate(
         f: LaunchFlight,
@@ -400,11 +433,21 @@ class LaunchPortal(private val scope: CoroutineScope) {
         onFrame: (() -> Unit)? = null,
         then: suspend () -> Unit,
     ) {
-        val velocity = f.anim.velocity
+        val rawVel = f.anim.velocity
+        val velocity = if (rawVel.isFinite()) rawVel.coerceIn(-3.5f, 3.5f) else 0f
+        val token = ++f.animToken
         f.job?.cancel()
-        f.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            f.anim.animateTo(target, spec, initialVelocity = velocity) { onFrame?.invoke() }
-            then()
+        f.job = scope.launch {
+            try {
+                f.anim.animateTo(target, spec, initialVelocity = velocity) {
+                    if (f.animToken == token) onFrame?.invoke()
+                }
+                if (f.animToken == token) then()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (f.animToken == token) finish(f)
+            }
         }
     }
 
@@ -433,15 +476,48 @@ const val DEBUG_SLOW_FACTOR = 5f
  * Открытие ≈ 350–400 мс с лёгким перелётом, закрытие ≈ 450–550 мс: окно мягко втягивается в значок,
  * а не схлопывается рывком.
  */
-fun launchSpecs(expressive: Boolean, fx: Fx, closeScale: Float, slow: Boolean): LaunchSpecs {
+fun launchSpecs(
+    expressive: Boolean,
+    fx: Fx,
+    closeScale: Float,
+    slow: Boolean,
+    style: LaunchAnimStyle = LaunchAnimStyle.EXPRESSIVE,
+): LaunchSpecs {
     val k = if (slow) DEBUG_SLOW_FACTOR else 1f
     val speed2 = fx.speed * fx.speed / (k * k)
+    val openDamp = when (style) {
+        // Expressive: упругий пружинный отскок Material 3
+        LaunchAnimStyle.EXPRESSIVE -> if (expressive) tunedDamping(0.72f, fx.bounce) else 1f
+        // iOS: шелковистое критическое затухание без лишней тряски
+        LaunchAnimStyle.IOS -> if (expressive) tunedDamping(0.90f, fx.bounce) else 1f
+        // HyperOS: энергичный хлёсткий старт и упругая посадка
+        LaunchAnimStyle.HYPEROS -> if (expressive) tunedDamping(0.68f, fx.bounce) else 1f
+        // One UI: максимально спокойная, тягучая и солидная кривая без отскока
+        LaunchAnimStyle.ONE_UI -> if (expressive) tunedDamping(0.96f, fx.bounce) else 1f
+    }
+    val openStiff = when (style) {
+        LaunchAnimStyle.EXPRESSIVE -> 250f
+        LaunchAnimStyle.IOS -> 285f
+        LaunchAnimStyle.HYPEROS -> 320f
+        LaunchAnimStyle.ONE_UI -> 225f
+    }
+    val closeDamp = when (style) {
+        LaunchAnimStyle.EXPRESSIVE -> if (expressive) tunedDamping(0.78f, fx.bounce) else 1f
+        LaunchAnimStyle.IOS -> if (expressive) tunedDamping(0.94f, fx.bounce) else 1f
+        LaunchAnimStyle.HYPEROS -> if (expressive) tunedDamping(0.76f, fx.bounce) else 1f
+        LaunchAnimStyle.ONE_UI -> if (expressive) tunedDamping(0.98f, fx.bounce) else 1f
+    }
+    val closeStiff = when (style) {
+        LaunchAnimStyle.EXPRESSIVE -> 175f
+        LaunchAnimStyle.IOS -> 195f
+        LaunchAnimStyle.HYPEROS -> 210f
+        LaunchAnimStyle.ONE_UI -> 160f
+    }
     return LaunchSpecs(
-        open = spring(dampingRatio = if (expressive) tunedDamping(0.78f, fx.bounce) else 1f, stiffness = 300f * speed2, visibilityThreshold = 0.0005f),
+        open = spring(dampingRatio = openDamp, stiffness = openStiff * speed2, visibilityThreshold = 0.0005f),
         close = spring(
-            // Без отскока и с мягкой жёсткостью: резкое схлопывание читается как пропавшая картинка
-            dampingRatio = if (expressive) tunedDamping(0.9f, fx.bounce) else 1f,
-            stiffness = 165f * speed2 / (closeScale * closeScale),
+            dampingRatio = closeDamp,
+            stiffness = closeStiff * speed2 / (closeScale * closeScale),
             visibilityThreshold = 0.0005f,
         ),
         // Прошлое окно уходит быстро и без отскока: внимание уже на новом приложении
@@ -538,6 +614,96 @@ private class PortalTools {
     val composeIconPath = iconPath.asComposePath()
 }
 
+private fun buildIos26DropletPath(
+    path: AndroidPath,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    anchorCx: Float,
+    anchorCy: Float,
+    screenW: Float,
+    screenH: Float,
+    suction: Float,
+    cornerR: Float,
+    customCornerRatio: Float,
+) {
+    path.rewind()
+    val curW = right - left
+    val curH = bottom - top
+    if (curW <= 1f || curH <= 1f) return
+
+    val s = suction.coerceIn(0f, 1f)
+    val minSide = min(curW, curH)
+    val k = 0.56f
+
+    val curCx = (left + right) * 0.5f
+    val halfScreenW = (screenW * 0.5f).coerceAtLeast(1f)
+    val halfScreenH = (screenH * 0.5f).coerceAtLeast(1f)
+    val normX = ((anchorCx - halfScreenW) / halfScreenW).coerceIn(-1f, 1f)
+    val normY = ((anchorCy - halfScreenH) / halfScreenH).coerceIn(-1f, 1f)
+    val iconAtTop = anchorCy < screenH * 0.45f
+    val yWeight = (abs(normY) * 1.15f).coerceIn(0.38f, 1f)
+
+    val farW = curW * (1f + 0.018f * s)
+    val nearW = max(minSide * 0.54f, curW * (1f - 0.30f * s))
+
+    val farShiftX = -normX * curW * 0.088f * s * yWeight
+    val nearShiftX = normX * curW * 0.032f * s * yWeight
+
+    val topW = if (iconAtTop) nearW else farW
+    val botW = if (iconAtTop) farW else nearW
+    val topCx = curCx + if (iconAtTop) nearShiftX else farShiftX
+    val botCx = curCx + if (iconAtTop) farShiftX else nearShiftX
+
+    val tlX = topCx - topW * 0.5f
+    val trX = topCx + topW * 0.5f
+    val blX = botCx - botW * 0.5f
+    val brX = botCx + botW * 0.5f
+
+    val maxRTop = min(topW * 0.46f, curH * 0.44f)
+    val maxRBot = min(botW * 0.46f, curH * 0.44f)
+    val baseR = if (customCornerRatio >= 0f) {
+        cornerR.coerceIn(2f, minSide * 0.48f)
+    } else {
+        cornerR.coerceIn(2f, minSide * 0.46f)
+    }
+    val nearBoost = 1f + 0.14f * s
+    val farBoost = 1f + 0.05f * s
+    val rTop = (baseR * if (iconAtTop) nearBoost else farBoost).coerceIn(2f, maxRTop.coerceAtLeast(2f))
+    val rBot = (baseR * if (iconAtTop) farBoost else nearBoost).coerceIn(2f, maxRBot.coerceAtLeast(2f))
+
+    val topStartX = tlX + rTop
+    val topEndX = trX - rTop
+    val botStartX = blX + rBot
+    val botEndX = brX - rBot
+    val rightTopY = top + rTop
+    val rightBotY = bottom - rBot
+    val leftTopY = top + rTop
+    val leftBotY = bottom - rBot
+
+    val rCtrl1X = lerpF(trX, brX, if (iconAtTop) 0.12f else 0.10f)
+    val rCtrl1Y = lerpF(rightTopY, rightBotY, 0.36f)
+    val rCtrl2X = lerpF(trX, brX, if (iconAtTop) 0.90f else 0.88f)
+    val rCtrl2Y = lerpF(rightTopY, rightBotY, 0.72f)
+
+    val lCtrl1X = lerpF(blX, tlX, if (iconAtTop) 0.10f else 0.12f)
+    val lCtrl1Y = lerpF(leftBotY, leftTopY, 0.28f)
+    val lCtrl2X = lerpF(blX, tlX, if (iconAtTop) 0.88f else 0.90f)
+    val lCtrl2Y = lerpF(leftBotY, leftTopY, 0.64f)
+
+    path.moveTo(topStartX, top)
+    if (topEndX > topStartX + 0.5f) path.lineTo(topEndX, top)
+    path.cubicTo(trX - rTop * (1f - k), top, trX, top + rTop * (1f - k), trX, rightTopY)
+    if (rightBotY > rightTopY + 0.5f) path.cubicTo(rCtrl1X, rCtrl1Y, rCtrl2X, rCtrl2Y, brX, rightBotY)
+    path.cubicTo(brX, bottom - rBot * (1f - k), brX - rBot * (1f - k), bottom, botEndX, bottom)
+    if (botEndX > botStartX + 0.5f) path.lineTo(botStartX, bottom)
+    path.cubicTo(blX + rBot * (1f - k), bottom, blX, bottom - rBot * (1f - k), blX, leftBotY)
+    if (leftBotY > leftTopY + 0.5f) path.cubicTo(lCtrl1X, lCtrl1Y, lCtrl2X, lCtrl2Y, tlX, leftTopY)
+    path.cubicTo(tlX, top + rTop * (1f - k), tlX + rTop * (1f - k), top, topStartX, top)
+    path.close()
+}
+
 private fun DrawScope.drawFlight(
     portal: LaunchPortal,
     f: LaunchFlight,
@@ -548,67 +714,195 @@ private fun DrawScope.drawFlight(
     cornerPx: Float,
     dim: Float,
 ) {
-    val p = f.progress
+    val p = f.progress.coerceIn(0f, 1f)
     val anchor = portal.anchorOf(f, size)
     val look = f.look
     val accent = f.tileColor ?: look?.accent?.takeIf { it != 0 }?.let { Color(it) } ?: fallback
     // Значок, куда летит окно, исчез вместе с меню приложений: окно гаснет вместе с ним, а не висит на столе
     val visibility = if (f.mode == AnchorMode.LIVE) f.lastVisibility else 1f
-    val alpha = (if (f.fade) smooth(0f, 0.35f, p) else 1f) * dim * visibility
+    val arrival = if (f.phase == LaunchPhase.Closing && !f.fade && f.source is LaunchSource.Home)
+        smooth(0f, 0.12f, p) else 1f
+    val alpha = (if (f.fade) smooth(0f, 0.35f, p) else arrival) * dim * visibility
     if (alpha <= 0f) return
 
-    // 1. Значок сначала заметно растёт сам; на перелёте в конце закрытия — чуть сжимается (отскок)
-    val grow = if (p >= 0f) 1f + GROW * smooth(0f, 0.25f, p) else (1f + p * DIP).coerceAtLeast(0.6f)
+    val style = portal.animStyle
+    val isClosing = f.phase == LaunchPhase.Closing
+    val pc = p.coerceIn(0f, 1f)
+
+    val grow = if (isClosing) 1f else when (style) {
+        LaunchAnimStyle.EXPRESSIVE -> 1f + 0.18f * smooth(0f, 0.24f, p)
+        LaunchAnimStyle.IOS -> 1f + 0.06f * smooth(0f, 0.24f, p)
+        LaunchAnimStyle.HYPEROS -> 1f + 0.14f * smooth(0f, 0.20f, p)
+        LaunchAnimStyle.ONE_UI -> 1f + 0.04f * smooth(0f, 0.28f, p)
+    }
     val halfW = anchor.width / 2f * grow
     val halfH = anchor.height / 2f * grow
     val cx = anchor.center.x
     val cy = anchor.center.y
 
-    // 2. Затем позиция и размер перетекают к окну; степень > 1 оставляет начало пути за ростом значка
-    val m = ((p - 0.06f) / (LAUNCH_AT - 0.06f)).coerceIn(0f, 1f).pow(1.35f)
-    // Высота догоняет ширину позже: у значка карточка почти квадратная, а не высокая «пилюля» с пропорциями
-    // экрана — так она садится в значок и при быстром открытии-закрытии не торчит над ним столбом
-    val mh = m.pow(1.5f)
-    val left = lerpF(cx - halfW, 0f, m)
-    val top = lerpF(cy - halfH, 0f, mh)
-    val right = lerpF(cx + halfW, size.width, m)
-    val bottom = lerpF(cy + halfH, size.height, mh)
+    // 2. Раздельные кривые tX / tY на открытие и закрытие под каждый стиль (iOS, HyperOS, One UI, Expressive)
+    val tX: Float
+    val tY: Float
+    when (style) {
+        LaunchAnimStyle.IOS -> {
+            if (isClosing) {
+                tX = pc.pow(0.96f)
+                tY = pc.pow(1.03f)
+            } else {
+                val inv = 1f - pc
+                tX = 1f - inv.pow(1.64f)
+                tY = 1f - inv.pow(1.48f)
+            }
+        }
+        LaunchAnimStyle.HYPEROS -> {
+            // HyperOS: карточка летит компактным квадратом по дуге, затем стремительно раскрывается по высоте
+            if (isClosing) {
+                tX = pc.pow(0.82f)
+                tY = pc.pow(1.42f)
+            } else {
+                val inv = 1f - pc
+                tX = 1f - inv.pow(1.45f)
+                tY = pc.pow(1.55f)
+            }
+        }
+        LaunchAnimStyle.ONE_UI -> {
+            // One UI: синхронное мягкое «пузырьковое» раскрытие без рывков
+            if (isClosing) {
+                tX = pc.pow(1.05f)
+                tY = pc.pow(1.05f)
+            } else {
+                val inv = 1f - pc
+                val ease = 1f - inv.pow(2.15f)
+                tX = ease
+                tY = ease
+            }
+        }
+        LaunchAnimStyle.EXPRESSIVE -> {
+            // Expressive: задержка старта для заметного подпрыгивания значка + выразительный морфинг
+            val baseM = ((p - 0.08f) / (LAUNCH_AT - 0.08f)).coerceIn(0f, 1f).pow(1.30f)
+            tX = baseM
+            tY = baseM.pow(1.48f)
+        }
+    }
+
+    val arcBell = sin((pc * PI).toFloat()).coerceIn(0f, 1f)
+    val normIconX = ((cx - size.width * 0.5f) / (size.width * 0.5f).coerceAtLeast(1f)).coerceIn(-1f, 1f)
+    val normIconY = ((cy - size.height * 0.5f) / (size.height * 0.5f).coerceAtLeast(1f)).coerceIn(-1f, 1f)
+    val arcOffsetX = when (style) {
+        LaunchAnimStyle.IOS -> normIconX * size.width * 0.016f * arcBell
+        // HyperOS: хорошо читаемая дуга полёта к центру экрана
+        LaunchAnimStyle.HYPEROS -> -normIconX * size.width * 0.085f * arcBell
+        else -> 0f
+    }
+    val arcOffsetY = when (style) {
+        LaunchAnimStyle.IOS -> normIconY * size.height * 0.012f * arcBell
+        LaunchAnimStyle.HYPEROS -> -size.height * 0.045f * arcBell
+        LaunchAnimStyle.ONE_UI -> -size.height * 0.025f * arcBell
+        else -> 0f
+    }
+
+    val left = lerpF(cx - halfW, 0f, tX) + arcOffsetX
+    val top = lerpF(cy - halfH, 0f, tY) + arcOffsetY
+    val right = lerpF(cx + halfW, size.width, tX) + arcOffsetX
+    val bottom = lerpF(cy + halfH, size.height, tY) + arcOffsetY
     val w = right - left
     val h = bottom - top
     if (w <= 0f || h <= 0f) return
 
+    val m = (tX * 0.45f + tY * 0.55f).coerceIn(0f, 1f)
+    val tSquare = min(tX, tY).coerceIn(0f, 1f)
+    val customRatio = portal.cornerPreset.ratio
+    val iosSuction = if (style == LaunchAnimStyle.IOS && !f.tile) {
+        (sin((tSquare * PI).toFloat()).coerceIn(0f, 1f) * if (isClosing) 0.98f else 0.86f).coerceIn(0f, 1f)
+    } else 0f
+    val iconAtTop = cy < size.height * 0.45f
+    val tiltDeg = when (style) {
+        LaunchAnimStyle.IOS -> -normIconX * 2.1f * iosSuction * (if (iconAtTop) -1f else 1f)
+        // HyperOS: заметный динамический наклон карточки на дуге
+        LaunchAnimStyle.HYPEROS -> normIconX * 8.5f * arcBell
+        else -> 0f
+    }
+
     // Свободная форма значка (из набора) не получает подложку чужой фигуры: контейнер проявляется чуть позже.
     // У растянутой плитки контейнер — это её фон, он нужен с первого кадра.
     val clip = look?.clip != false
-    val containerAlpha = (if (clip || f.tile) 1f else smooth(0f, 0.2f, m)) * alpha
+    val oneUiCloseFade = if (style == LaunchAnimStyle.ONE_UI && isClosing) smooth(0f, 0.18f, pc) else 1f
+    val containerAlpha = (if (clip || f.tile) 1f else smooth(0f, 0.2f, m)) * alpha * oneUiCloseFade
     // Содержимое значка перетекает в «содержимое приложения»: цвет значка → поверхность, на которую ляжет окно
     val container = lerp(accent, f.endColor ?: surface, smooth(0.2f, 0.8f, m))
     if (containerAlpha > 0f) {
         t.path.rewind()
-        if (f.tile) {
-            // Плитка растянутого приложения: сразу повторяем её форму (скруглённый прямоугольник),
-            // а дальше скругление перетекает в скругление окна. Значок при этом остаётся квадратным.
-            val base = min(w, h) * ShapeMorphs.WINDOW_CORNER
-            val rx = if (m < MORPH_END) {
-                lerpF(f.tileCornerPx, base, smooth(0f, 1f, m / MORPH_END))
+        val minSide = min(w, h)
+        val base = minSide * ShapeMorphs.WINDOW_CORNER
+        val useIosDroplet = style == LaunchAnimStyle.IOS && !f.tile && iosSuction > 0.025f && tSquare > 0.02f
+        if (useIosDroplet) {
+            val r = if (customRatio >= 0f) {
+                val customR = minSide * customRatio
+                lerpF(lerpF(base, customR, smooth(0f, 0.16f, tSquare)), cornerPx, smooth(0.84f, 1f, tSquare))
             } else {
-                lerpF(base, cornerPx, smooth(0f, 1f, (m - MORPH_END) / (1f - MORPH_END)))
+                lerpF(base, cornerPx, smooth(0f, 1f, tSquare)) + minSide * 0.11f * iosSuction
+            }
+            buildIos26DropletPath(
+                path = t.path,
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                anchorCx = cx,
+                anchorCy = cy,
+                screenW = size.width,
+                screenH = size.height,
+                suction = iosSuction,
+                cornerR = r,
+                customCornerRatio = customRatio,
+            )
+        } else if (customRatio >= 0f) {
+            val customR = minSide * customRatio
+            val startR = if (f.tile) f.tileCornerPx else base
+            val inMid = lerpF(startR, customR, smooth(0f, 0.18f, tSquare))
+            val r = lerpF(inMid, cornerPx, smooth(0.82f, 1f, tSquare)).coerceIn(0f, minSide * 0.5f)
+            t.path.addRoundRect(left, top, right, bottom, r, r, AndroidPath.Direction.CW)
+        } else if (f.tile) {
+            val rx = if (tSquare < MORPH_END) {
+                lerpF(f.tileCornerPx, base, smooth(0f, 1f, tSquare / MORPH_END))
+            } else {
+                lerpF(base, cornerPx, smooth(0f, 1f, (tSquare - MORPH_END) / (1f - MORPH_END)))
             }
             t.path.addRoundRect(left, top, right, bottom, rx, rx, AndroidPath.Direction.CW)
-        } else if (m < MORPH_END) {
-            f.morph.toPath(smooth(0f, 1f, m / MORPH_END), t.path)
+        } else if (style == LaunchAnimStyle.ONE_UI) {
+            // One UI: ярко выраженная кругло-овальная капсула, которая держится до 65% пути
+            val midOval = minSide * 0.49f
+            val r = if (tSquare < 0.22f) {
+                lerpF(base, midOval, smooth(0f, 0.22f, tSquare))
+            } else if (tSquare < 0.65f) {
+                midOval
+            } else {
+                val tail = ((tSquare - 0.65f) / 0.35f).coerceIn(0f, 1f).pow(1.6f)
+                lerpF(midOval, cornerPx, tail)
+            }.coerceIn(0f, minSide * 0.5f)
+            t.path.addRoundRect(left, top, right, bottom, r, r, AndroidPath.Direction.CW)
+        } else if (tSquare < (if (style == LaunchAnimStyle.EXPRESSIVE) 0.34f else MORPH_END)) {
+            val morphLim = if (style == LaunchAnimStyle.EXPRESSIVE) 0.34f else MORPH_END
+            f.morph.toPath(smooth(0f, 1f, tSquare / morphLim), t.path)
             t.matrix.reset()
             t.matrix.setScale(w, h)
             t.matrix.postTranslate(left, top)
             t.path.transform(t.matrix)
         } else {
-            // Скругление окна плавно уходит к скруглению дисплея: резкого перехода в прямоугольник нет
-            val k = smooth(0f, 1f, (m - MORPH_END) / (1f - MORPH_END))
-            val rx = lerpF(w * ShapeMorphs.WINDOW_CORNER, cornerPx, k)
-            val ry = lerpF(h * ShapeMorphs.WINDOW_CORNER, cornerPx, k)
+            val morphLim = if (style == LaunchAnimStyle.EXPRESSIVE) 0.34f else MORPH_END
+            val k = smooth(0f, 1f, (tSquare - morphLim) / (1f - morphLim))
+            val rx = lerpF(w * ShapeMorphs.WINDOW_CORNER, cornerPx, k).coerceIn(0f, minSide * 0.5f)
+            val ry = lerpF(h * ShapeMorphs.WINDOW_CORNER, cornerPx, k).coerceIn(0f, minSide * 0.5f)
             t.path.addRoundRect(left, top, right, bottom, rx, ry, AndroidPath.Direction.CW)
         }
-        drawPath(t.composePath, container, alpha = containerAlpha)
+        withTransform({
+            if (abs(tiltDeg) > 0.05f) {
+                rotate(degrees = tiltDeg, pivot = Offset((left + right) * 0.5f, (top + bottom) * 0.5f))
+            }
+        }) {
+            drawPath(t.composePath, container, alpha = containerAlpha)
+
+        }
     }
 
     // 3. Значок внутри растёт вместе с окном и держится, пока не появится окно приложения, — как заставка

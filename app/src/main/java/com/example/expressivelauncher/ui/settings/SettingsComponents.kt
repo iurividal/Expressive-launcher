@@ -4,24 +4,15 @@ package com.example.expressivelauncher.ui.settings
 
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.SegmentedButton
-import com.example.expressivelauncher.ui.components.LiquidSurface
 import com.example.expressivelauncher.ui.components.cornerGlints
 import com.example.expressivelauncher.ui.components.glassEdge
 import com.example.expressivelauncher.ui.components.liquidPress
 import com.example.expressivelauncher.ui.components.LocalWallLiquid
 import android.graphics.Color as AndroidColor
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -55,6 +45,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Edit
@@ -68,8 +61,16 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.compositionLocalOf
 import androidx.graphics.shapes.Morph
@@ -167,75 +168,21 @@ private fun Color.isLight(): Boolean = (0.299f * red + 0.587f * green + 0.114f *
 
 // ---------------------------------------------------------------- «герой»
 
-/** Верхняя карточка: показывает, назначен ли лаунчер основным, и вращает фигуру, пока нет. */
-@Composable
-fun HeroCard(blob: Blob, isDefault: Boolean, onMakeDefault: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val rotation = remember { Animatable(0f) }
-    LaunchedEffect(isDefault) {
-        if (!isDefault) while (true) rotation.animateTo(rotation.value + 360f, tween(16000, easing = LinearEasing))
-        else rotation.animateTo(rotation.value + 45f, spring(dampingRatio = 0.5f, stiffness = 120f))
-    }
-    val container by animateColorAsState(if (isDefault) cs.primaryContainer else cs.tertiaryContainer, label = "heroBg")
-    val onContainer = if (isDefault) cs.onPrimaryContainer else cs.onTertiaryContainer
-    Column(
-        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.extraLarge).background(panelColor(container))
-            .glassEdge(MaterialTheme.shapes.extraLarge, colored = true).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            BlobBadge(blob.shape(), if (isDefault) cs.primary else cs.tertiary, 84.dp, rotation = { rotation.value % 360f }) {
-                Icon(
-                    if (isDefault) Icons.Rounded.Check else Icons.Rounded.Home,
-                    null, tint = if (isDefault) cs.onPrimary else cs.onTertiary, modifier = Modifier.size(38.dp),
-                )
-            }
-            Column(Modifier.weight(1f)) {
-                Text(
-                    stringResource(if (isDefault) R.string.hero_ready else R.string.hero_almost),
-                    style = MaterialTheme.typography.headlineSmallEmphasized, color = onContainer,
-                )
-                Text(
-                    stringResource(if (isDefault) R.string.hero_ready_sub else R.string.hero_almost_sub),
-                    style = MaterialTheme.typography.bodyMedium, color = onContainer.copy(alpha = 0.8f),
-                )
-            }
-        }
-        AnimatedVisibility(
-            visible = !isDefault,
-            enter = expandVertically(tunedSpring(0.8f, 400f)) + fadeIn(),
-            exit = shrinkVertically(tunedSpring(0.9f, 400f)) + fadeOut(),
-        ) {
-            // Кнопка среднего размера Expressive (56 dp)
-            Button(
-                onClick = onMakeDefault,
-                shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
-                contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
-                modifier = Modifier.fillMaxWidth().heightIn(ButtonDefaults.MediumContainerHeight).then(with(com.example.expressivelauncher.ui.components.GlassControls) { Modifier.control() }),
-            ) {
-                Text(stringResource(R.string.hero_action), style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------- группы и пункты
 
-/** Круглая стеклянная кнопка «Назад» в стиле Apple iOS 26 Liquid Glass: настоящее преломление, блики только на углах и жидкое растяжение. */
+/** Круглая кнопка «Назад» в стиле iOS без жидкого стекла и без нижней тени. */
 @Composable
 fun GlassBackButton(dark: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val haptics = LocalHaptics.current
     val fg = if (dark) Color.White else Color(0xFF1C1C1E)
-    val bg = if (dark) Color(0xFF242428) else Color.White
+    val bg = if (dark) Color(0xFF1C1C1E) else Color.White
     Box(
         modifier = modifier
             .padding(start = 12.dp)
             .size(42.dp)
             .liquidPress()
-            .shadow(if (dark) 8.dp else 10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.16f), spotColor = Color.Black.copy(alpha = 0.16f))
             .clip(CircleShape)
             .background(bg)
-            .cornerGlints(CircleShape, if (dark) 0.9f else 0.7f)
             .clickable { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onClick() },
         contentAlignment = Alignment.Center,
     ) {
@@ -251,6 +198,7 @@ fun GlassBackButton(dark: Boolean, onClick: () -> Unit, modifier: Modifier = Mod
 private fun LiquidGlassSwitch(checked: Boolean, enabled: Boolean, onCheckedChange: (Boolean) -> Unit) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     var held by remember { mutableStateOf(false) }
+    val update by rememberUpdatedState(onCheckedChange)
     val trackColor by animateColorAsState(
         when {
             checked -> Color(0xFF34C759)
@@ -282,22 +230,16 @@ private fun LiquidGlassSwitch(checked: Boolean, enabled: Boolean, onCheckedChang
             .background(trackColor.copy(alpha = if (enabled) 1f else 0.45f))
             .pointerInput(enabled, checked) {
                 if (!enabled) return@pointerInput
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    held = true
-                    var dragged = false
-                    var latestX = down.position.x
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) break
-                        if (kotlin.math.abs(ch.position.x - down.position.x) > 8f) dragged = true
-                        latestX = ch.position.x
-                    }
-                    held = false
-                    val next = if (dragged) latestX > size.width / 2f else !checked
-                    if (next != checked) onCheckedChange(next)
-                }
+                var latestX = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { held = true },
+                    onDragCancel = { held = false },
+                    onDragEnd = {
+                        held = false
+                        val next = latestX > size.width / 2f
+                        if (next != checked) update(next)
+                    },
+                ) { change, _ -> latestX = change.position.x }
             },
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -342,22 +284,31 @@ private fun LiquidGlassSlider(
     Box(
         modifier
             .fillMaxWidth()
-            .height(36.dp)
-            .pointerInput(range, steps) {
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    dragging = true
-                    val pad = 18.dp.toPx()
-                    val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                    cb(quantize((down.position.x - pad) / usable))
-                    while (true) {
-                        val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) break
-                        ch.consume()
-                        cb(quantize((ch.position.x - pad) / usable))
+            .height(44.dp)
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(value, range, steps)
+                setProgress { requested ->
+                    val next = quantize((requested - range.start) / span)
+                    if (next == value) false else {
+                        cb(next)
+                        finish()
+                        true
                     }
-                    dragging = false
+                }
+            }
+            .pointerInput(range, steps) {
+                detectTapGestures { point ->
+                    cb(quantize((point.x - 18.dp.toPx()) / (size.width - 36.dp.toPx()).coerceAtLeast(1f)))
                     finish()
+                }
+            }
+            .pointerInput(range, steps) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragging = true },
+                    onDragCancel = { dragging = false; finish() },
+                    onDragEnd = { dragging = false; finish() },
+                ) { change, _ ->
+                    cb(quantize((change.position.x - 18.dp.toPx()) / (size.width - 36.dp.toPx()).coerceAtLeast(1f)))
                 }
             },
         contentAlignment = Alignment.CenterStart,
@@ -420,19 +371,22 @@ private fun Color.isNeutralSurface(): Boolean {
         this == cs.surfaceContainerHigh || this == cs.surfaceContainerHighest || this == cs.surfaceContainerLowest || this == cs.surfaceVariant
 }
 
+@Composable
+private fun settingsRowColor(): Color {
+    val cs = MaterialTheme.colorScheme
+    return if (cs.surface.luminance() < 0.5f) cs.surfaceContainerHigh else cs.surfaceContainerLowest
+}
+
 /** Морфинг углов при нажатии есть только в темах с выразительными формами. */
 @Composable
 private fun pressCorner(pressed: Boolean, label: String): Dp {
-    val morph = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.morph
-    val corner by animateDpAsState(if (pressed && morph) 20.dp else 4.dp, MaterialTheme.motionScheme.fastSpatialSpec(), label = label)
+    if (!com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.morph) return 4.dp
+    val corner by animateDpAsState(if (pressed) 20.dp else 4.dp, MaterialTheme.motionScheme.fastSpatialSpec(), label = label)
     return corner.coerceAtLeast(0.dp)
 }
 
 /** Считает секции на странице, чтобы они появлялись друг за другом. */
 val LocalSectionCounter = compositionLocalOf { intArrayOf(0) }
-
-/** Счётчик пунктов внутри одной секции Liquid Glass: первый пункт не рисует верхний разделитель. */
-private val LocalGlassItemIndex = compositionLocalOf<IntArray?> { null }
 
 /** Группа: крупные скругления снаружи, мелкие между пунктами. */
 @Composable
@@ -441,7 +395,7 @@ fun SettingsSection(title: String?, content: @Composable ColumnScope.() -> Unit)
     val order = remember { counter[0]++ }
     val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    Column(Modifier.staggerIn(order, stepMs = 40L), verticalArrangement = Arrangement.spacedBy(if (glass) 6.dp else 8.dp)) {
+    Column(if (glass) Modifier else Modifier.staggerIn(order, stepMs = 40L), verticalArrangement = Arrangement.spacedBy(if (glass) 6.dp else 8.dp)) {
         if (title != null) {
             Text(
                 title,
@@ -451,33 +405,14 @@ fun SettingsSection(title: String?, content: @Composable ColumnScope.() -> Unit)
                 color = if (glass) (if (dark) Color(0xFF98989F) else Color(0xFF6E6E73)) else MaterialTheme.colorScheme.primary,
             )
         }
-        val itemCounter = remember { intArrayOf(0) }
-        itemCounter[0] = 0
-        val cardShape = if (glass) RoundedCornerShape(26.dp) else MaterialTheme.shapes.largeIncreased
-        CompositionLocalProvider(LocalGlassItemIndex provides if (glass) itemCounter else null) {
-            if (glass) {
-                // Чистые белые скруглённые карточки iOS 26 Настроек (#FFFFFF в светлой теме, #1C1C1E в тёмной)
-                val cardBg = if (dark) Color(0xFF1C1C1E) else Color.White
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .shadow(if (dark) 0.dp else 4.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.06f), spotColor = Color.Black.copy(alpha = 0.06f))
-                        .clip(cardShape)
-                        .background(cardBg),
-                    verticalArrangement = Arrangement.spacedBy(0.dp),
-                    content = content,
-                )
-            } else {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(cardShape)
-                        .glassEdge(cardShape),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    content = content,
-                )
-            }
-        }
+        val cardShape = if (glass) RoundedCornerShape(26.dp) else MaterialTheme.shapes.extraLarge
+        val panel = if (glass) Modifier.background(if (dark) Color(0xFF1C1C1E) else Color.White)
+            else Modifier.glassEdge(cardShape)
+        Column(
+            Modifier.fillMaxWidth().clip(cardShape).then(panel),
+            verticalArrangement = Arrangement.spacedBy(if (glass) 1.dp else 2.dp),
+            content = content,
+        )
     }
 }
 
@@ -487,21 +422,18 @@ fun GroupItem(onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val haptics = LocalHaptics.current
-    val corner = pressCorner(pressed, "itemCorner")
     val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
-    val itemCounter = LocalGlassItemIndex.current
-    val showTopDivider = if (glass && itemCounter != null) (itemCounter[0]++ > 0) else false
+    val corner = if (glass || onClick == null) 4.dp else pressCorner(pressed, "itemCorner")
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val divider = if (dark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.07f)
     Box(
         Modifier.fillMaxWidth()
             .then(
                 if (glass) Modifier.drawBehind {
-                    if (showTopDivider) {
-                        val inset = 68.dp.toPx()
-                        drawLine(divider, Offset(inset, 0f), Offset(size.width - 16.dp.toPx(), 0f), strokeWidth = 0.6.dp.toPx())
-                    }
-                } else Modifier.clip(RoundedCornerShape(corner)).background(panelColor(MaterialTheme.colorScheme.surfaceBright))
+                    // Разделитель лежит в зазоре. У первого ряда его отсекает граница секции.
+                    val y = -0.5.dp.toPx()
+                    drawLine(divider, Offset(64.dp.toPx(), y), Offset(size.width - 16.dp.toPx(), y), strokeWidth = 1f)
+                } else Modifier.clip(RoundedCornerShape(corner)).background(settingsRowColor())
             )
             .then(
                 if (onClick != null) Modifier.clickable(interactionSource = interaction, indication = LocalIndication.current) { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onClick() }
@@ -523,10 +455,10 @@ fun IconBadge(
             Modifier
                 .size(34.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (dark) Color.White.copy(alpha = 0.12f) else Color(0xFF007AFF).copy(alpha = 0.12f)),
+                .background(if (dark) Color(0xFF293544) else Color(0xFFE7F1FF)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, null, tint = if (dark) Color(0xFF64D2FF) else Color(0xFF007AFF), modifier = Modifier.size(20.dp))
+            Icon(icon, null, tint = if (dark) Color(0xFF79B9FF) else Color(0xFF0062CE), modifier = Modifier.size(20.dp))
         }
         return
     }
@@ -553,9 +485,15 @@ fun ItemTitle(icon: ImageVector, title: String, subtitle: String?) {
 fun ToggleItem(icon: ImageVector, title: String, subtitle: String?, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     val haptics = LocalHaptics.current
     val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
-    GroupItem(onClick = if (enabled) ({ onChange(!checked) }) else null) {
+    val update: (Boolean) -> Unit = {
+        haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+        onChange(it)
+    }
+    GroupItem {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            Modifier.fillMaxWidth()
+                .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = update)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -564,12 +502,12 @@ fun ToggleItem(icon: ImageVector, title: String, subtitle: String?, checked: Boo
                 LiquidGlassSwitch(
                     checked = checked,
                     enabled = enabled,
-                    onCheckedChange = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onChange(it) },
+                    onCheckedChange = update,
                 )
             } else {
                 Switch(
                     checked = checked,
-                    onCheckedChange = { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onChange(it) },
+                    onCheckedChange = null,
                     enabled = enabled,
                     thumbContent = if (checked) {
                         { Icon(Icons.Rounded.Check, null, modifier = Modifier.size(SwitchDefaults.IconSize)) }
@@ -670,6 +608,41 @@ fun SliderItem(
 fun <T> ButtonGroup(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
     val haptics = LocalHaptics.current
     val spec = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current
+    val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+    val measure = androidx.compose.ui.text.rememberTextMeasurer()
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val padding = if (spec.lite) 34.dp else 22.dp
+        val available = (constraints.maxWidth / options.size.coerceAtLeast(1)) - with(androidx.compose.ui.platform.LocalDensity.current) { padding.roundToPx() }
+        if (options.any { measure.measure(it.second, style, softWrap = false).size.width > available }) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                options.forEach { (id, label) ->
+                    val active = id == selected
+                    val cs = MaterialTheme.colorScheme
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
+                            .background(if (active) cs.secondaryContainer else Color.Transparent)
+                            .selectable(active, role = Role.RadioButton) {
+                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                onSelect(id)
+                            }.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(label, Modifier.weight(1f), color = if (active) cs.onSecondaryContainer else cs.onSurface, style = style)
+                        if (active) Icon(Icons.Rounded.Check, null, tint = cs.onSecondaryContainer)
+                    }
+                }
+            }
+        } else {
+            InlineButtonGroup(options, selected, onSelect)
+        }
+    }
+}
+
+@Composable
+private fun <T> InlineButtonGroup(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+    val haptics = LocalHaptics.current
+    val spec = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current
     // Liquid Glass (iOS 26): стеклянный сегментированный переключатель с жидким нажатием и угловыми бликами
     if (spec.glass) {
         val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -686,13 +659,10 @@ fun <T> ButtonGroup(options: List<Pair<T, String>>, selected: T, onSelect: (T) -
                 Box(
                     Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .liquidPress()
-                        .then(if (isSel) Modifier.shadow(2.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.12f)) else Modifier)
+                        .heightIn(min = 40.dp)
                         .clip(CircleShape)
                         .background(if (isSel) selBg else Color.Transparent)
-                        .then(if (isSel) Modifier.cornerGlints(CircleShape, 0.8f) else Modifier)
-                        .clickable { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onSelect(id) },
+                        .selectable(isSel, role = Role.RadioButton) { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onSelect(id) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -756,33 +726,67 @@ fun <T> ButtonGroup(options: List<Pair<T, String>>, selected: T, onSelect: (T) -
 fun <T> ChoiceItem(icon: ImageVector, title: String, subtitle: String?, options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
     val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
     val haptics = LocalHaptics.current
+    if (options.size >= 6 || (glass && options.size > 3)) {
+        var expanded by remember { mutableStateOf(false) }
+        val value = options.firstOrNull { it.first == selected }?.second
+        GroupItem(onClick = { expanded = true }) {
+            Column {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f)) { ItemTitle(icon, title, listOfNotNull(subtitle, value).joinToString("\n")) }
+                    Icon(Icons.Rounded.UnfoldMore, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false },
+                    shape = RoundedCornerShape(20.dp),
+                    containerColor = panelColor(MaterialTheme.colorScheme.surfaceBright),
+                    tonalElevation = 0.dp,
+                ) {
+                    options.forEach { (id, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            trailingIcon = { if (id == selected) Icon(Icons.Rounded.Check, null) },
+                            modifier = Modifier.semantics { this.selected = id == selected },
+                            onClick = {
+                                expanded = false
+                                if (id != selected) {
+                                    haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                    onSelect(id)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     GroupItem {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             ItemTitle(icon, title, subtitle)
-            // M3 Expressive: Connected ButtonGroup — для 2–3 вариантов; для 4+ — FlowRow из нативных FilterChip
             if (options.size > 3) {
-                if (glass) {
-                    options.chunked(3).forEach { ButtonGroup(it, selected, onSelect) }
-                } else {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        options.forEach { (id, label) ->
-                            val isSel = id == selected
-                            FilterChip(
-                                selected = isSel,
-                                onClick = {
-                                    haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
-                                    onSelect(id)
-                                },
-                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                leadingIcon = if (isSel) {
-                                    { Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }
-                                } else null,
-                            )
-                        }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    options.forEach { (id, label) ->
+                        val isSel = id == selected
+                        FilterChip(
+                            selected = isSel,
+                            onClick = {
+                                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                                onSelect(id)
+                            },
+                            label = { Text(label) },
+                            leadingIcon = if (isSel) {
+                                { Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }
+                            } else null,
+                        )
                     }
                 }
             } else {
@@ -805,66 +809,67 @@ fun InfoCard(icon: ImageVector, text: String) {
     }
 }
 
-/** Плитка категории на главной: значок в цветном круге, цвета чередуются (как в настройках Android 16). */
+/** На главной выделяем активную тему, остальные категории читаются как единый список. */
 @Composable
-fun CategoryTile(icon: ImageVector, title: String, subtitle: String, index: Int, onClick: () -> Unit) {
+fun CategoryTile(page: SettingsPage, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
-    if (glass) {
-        val iosColors = listOf(
-            Color(0xFF007AFF), Color(0xFFFF9500), Color(0xFFAF52DE),
-            Color(0xFF34C759), Color(0xFFFF3B30), Color(0xFF5856D6),
-            Color(0xFF32ADE6), Color(0xFFFF2D55), Color(0xFF8E8E93),
-        )
-        val badgeColor = iosColors[index % iosColors.size]
+    val spec = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current
+    val title = stringResource(page.title)
+    val icon = page.icon
+    if (spec.glass) {
         GroupItem(onClick = onClick) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Box(
-                    Modifier.size(34.dp).clip(RoundedCornerShape(9.dp)).background(badgeColor),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Icon(Icons.Rounded.ChevronRight, null, tint = cs.onSurfaceVariant.copy(alpha = 0.65f))
+                IconBadge(icon)
+                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = cs.onSurfaceVariant.copy(alpha = 0.72f))
             }
         }
         return
     }
-    val (bg, fg) = when (index % 3) {
-        0 -> cs.primaryContainer to cs.onPrimaryContainer
-        1 -> cs.secondaryContainer to cs.onSecondaryContainer
-        else -> cs.tertiaryContainer to cs.onTertiaryContainer
-    }
+    val subtitle = stringResource(if (page == SettingsPage.THEMES) spec.title else page.subtitle)
     val interaction = remember { MutableInteractionSource() }
     val haptics = LocalHaptics.current
     val pressed by interaction.collectIsPressedAsState()
     val corner = pressCorner(pressed, "tileCorner")
+    val ink = cs.onSurface
+    val muted = cs.onSurfaceVariant
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(corner)).background(panelColor(cs.surfaceBright))
-            .clickable(interactionSource = interaction, indication = LocalIndication.current) { haptics.play(HapticKind.CLICK, HapticGroup.TOUCH); onClick() }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(corner))
+            .background(settingsRowColor())
+            .clickable(interactionSource = interaction, indication = LocalIndication.current) {
+                haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+                onClick()
+            }
+            .padding(horizontal = 16.dp, vertical = if (spec.lite) 10.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Box(
-            Modifier.size(44.dp).clip(CircleShape).background(bg),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, null, tint = fg, modifier = Modifier.size(22.dp))
+        if (spec.lite) {
+            Icon(icon, null, tint = cs.primary, modifier = Modifier.size(24.dp))
+        } else {
+            val badgeCorner by animateDpAsState(
+                if (pressed) 12.dp else 22.dp, MaterialTheme.motionScheme.fastSpatialSpec(), label = "categoryBadge",
+            )
+            Box(
+                Modifier.size(44.dp).clip(RoundedCornerShape(badgeCorner.coerceAtLeast(0.dp))).background(cs.secondaryContainer),
+                contentAlignment = Alignment.Center,
+            ) { Icon(icon, null, tint = cs.onSecondaryContainer, modifier = Modifier.size(23.dp)) }
         }
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                title, color = ink,
+                style = if (spec.lite) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleMediumEmphasized,
+            )
+            Text(
+                subtitle, color = muted, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = if (spec.lite) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            )
         }
-        Icon(Icons.Rounded.ChevronRight, null, tint = cs.onSurfaceVariant)
+        Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = muted)
     }
 }
 
@@ -964,13 +969,9 @@ fun ColorPickerDialog(initial: Int, onDismiss: () -> Unit, onPick: (Int) -> Unit
     var hex by remember { mutableStateOf(String.format("%06X", color.toArgb() and 0xFFFFFF)) }
     fun syncHex() { hex = String.format("%06X", hsv(h, s, v).toArgb() and 0xFFFFFF) }
     val cs = MaterialTheme.colorScheme
-    // Liquid Glass: диалог — стекло (полупрозрачный тон и кромка с бликами на углах)
-    val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
-    val dialogShape = AlertDialogDefaults.shape
     AlertDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.glassEdge(dialogShape),
-        containerColor = if (glass) cs.surfaceContainerHigh.copy(alpha = 0.86f) else AlertDialogDefaults.containerColor,
+        containerColor = AlertDialogDefaults.containerColor,
         title = { Text(stringResource(R.string.pick_color)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {

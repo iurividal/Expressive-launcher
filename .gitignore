@@ -23,6 +23,6 @@ build/
 *.jks
 *.keystore
 
-# Заметки для Claude Code — локальные, в репозиторий не публикуются
-CLAUDE.md
+# Локальные заметки для Codex, не добавлять в git
+AGENTS.md
 .claude/

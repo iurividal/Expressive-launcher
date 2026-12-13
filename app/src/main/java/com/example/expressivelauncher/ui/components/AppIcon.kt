@@ -124,6 +124,28 @@ class IconLook(
     val tileImage: ImageBitmap? = null,
 )
 
+/** Кэш расчёта внешнего вида значков: убирает повторные аллокации ColorMatrix/ColorFilter при прокрутке. */
+private val iconLookCache = android.util.LruCache<String, IconLook>(256)
+
+/** Кэш общих шейдеров бликов по размеру и силе: все значки одного размера делят один Shader. */
+private val iconSpecularCache = android.util.LruCache<Long, android.graphics.Shader>(64)
+
+private fun cachedCornerRim(w: Float, h: Float, strength: Float): android.graphics.Shader {
+    val wi = w.toInt().coerceIn(1, 2047)
+    val hi = h.toInt().coerceIn(1, 2047)
+    val sq = (strength * 100f).toInt().coerceIn(0, 255)
+    val key = (wi.toLong() shl 32) or (hi.toLong() shl 16) or sq.toLong()
+    return iconSpecularCache.get(key) ?: Specular.cornerRim(w, h, strength, rim = 0f).also { iconSpecularCache.put(key, it) }
+}
+
+private fun cachedInnerGloss(w: Float, h: Float, strength: Float): android.graphics.Shader {
+    val wi = w.toInt().coerceIn(1, 2047)
+    val hi = h.toInt().coerceIn(1, 2047)
+    val sq = (strength * 100f).toInt().coerceIn(0, 255)
+    val key = (1L shl 62) or (wi.toLong() shl 32) or (hi.toLong() shl 16) or sq.toLong()
+    return iconSpecularCache.get(key) ?: Specular.innerGloss(w, h, strength).also { iconSpecularCache.put(key, it) }
+}
+
 /**
  * [glass] — тема Liquid Glass: стиль и блики берутся из её настроек. Значки из icon pack
  * получают те же блики и стили поверх своей картинки.
@@ -139,8 +161,13 @@ fun iconLook(
     val id = System.identityHashCode(icon)
     val highlight = if (glass) settings.glassIconHighlight else IconHighlight.OFF
     val strength = settings.glassHighlightStrength
-    val masked = !(icon.custom && !settings.iconThemeMask)
     val dark = colors.surface.luminance() < 0.5f
+    val lookupKey = "$id|$glass|${settings.glassIconStyle.ordinal}|${highlight.ordinal}|${(strength * 100).toInt()}|" +
+        "$dark|${colors.primary.toArgb()}|${colors.primaryFixed.toArgb()}|${colors.surface.toArgb()}|" +
+        "${settings.themedIcons}|${settings.themedIconColors}|${settings.themedIconFgColors}|${settings.iconThemeMask}|" +
+        "${appStyle?.themedBackground}|${appStyle?.themedForeground}"
+    iconLookCache.get(lookupKey)?.let { return it }
+    val masked = !(icon.custom && !settings.iconThemeMask)
     val hl = "$highlight|$strength"
     if (glass && settings.glassIconStyle != GlassIconStyle.NORMAL && !settings.themedIcons) {
         val clear = settings.glassIconStyle == GlassIconStyle.CLEAR
@@ -166,7 +193,7 @@ fun iconLook(
             image = image, background = plate, filter = filter, clip = true, accent = plate.copy(alpha = 1f).toArgb(),
             inset = inset, highlight = highlight, highlightStrength = strength,
             cacheKey = "g$id|${settings.glassIconStyle}|${plate.toArgb()}|${glyph.toArgb()}|$hl",
-        )
+        ).also { iconLookCache.put(lookupKey, it) }
     }
     // Без собственного монохромного слоя перекрашиваем исходный значок в два цвета.
     val themed = settings.themedIcons && icon.mono != null
@@ -229,17 +256,21 @@ fun iconLook(
         themedForeground = themedFg.takeIf { settings.themedIcons },
         tileBackground = tileBackground,
         tileImage = icon.fg.takeIf { !themed && !duotone },
-    )
+    ).also { iconLookCache.put(lookupKey, it) }
 }
 
 /** Переводит значок в два цвета темы: тёмные места — в [dark], светлые — в [light]. */
 private fun duotoneFilter(dark: Color, light: Color): ColorFilter {
-    fun row(d: Float, l: Float): List<Float> {
-        val k = l - d
-        return listOf(k * 0.3f, k * 0.59f, k * 0.11f, 0f, d * 255f)
-    }
-    val m = row(dark.red, light.red) + row(dark.green, light.green) + row(dark.blue, light.blue) + listOf(0f, 0f, 0f, 1f, 0f)
-    return ColorFilter.colorMatrix(ColorMatrix(m.toFloatArray()))
+    val dr = light.red - dark.red
+    val dg = light.green - dark.green
+    val db = light.blue - dark.blue
+    val m = floatArrayOf(
+        dr * 0.30f, dr * 0.59f, dr * 0.11f, 0f, dark.red * 255f,
+        dg * 0.30f, dg * 0.59f, dg * 0.11f, 0f, dark.green * 255f,
+        db * 0.30f, db * 0.59f, db * 0.11f, 0f, dark.blue * 255f,
+        0f, 0f, 0f, 1f, 0f,
+    )
+    return ColorFilter.colorMatrix(ColorMatrix(m))
 }
 
 /**
@@ -253,13 +284,17 @@ object IconBitmaps {
         override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
     }
 
-    /** Один фоновый поток для рендера значков: значки идут по очереди, видеокарта не получает пачку задач разом. */
+    /** Два фоновых потока для рендера значков: ускоряет первичную прорисовку меню приложений без нагрузки на UI. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val renderDispatcher = kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1)
+    val renderDispatcher = kotlinx.coroutines.Dispatchers.Default.limitedParallelism(2)
 
     fun get(key: String): ImageBitmap? = cache.get(key)
     fun put(key: String, bitmap: ImageBitmap) { cache.put(key, bitmap) }
-    fun clear() = cache.evictAll()
+    fun clear() {
+        cache.evictAll()
+        iconLookCache.evictAll()
+        iconSpecularCache.evictAll()
+    }
 
     /** Рисует [draw] в аппаратный растр. До Android 9 такого API нет — тогда null и значок рисуется вживую. */
     fun render(w: Int, h: Int, draw: (android.graphics.Canvas) -> Unit): ImageBitmap? {
@@ -300,8 +335,8 @@ internal class IconPainter(
         IconHighlight.CORNERS -> android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             style = android.graphics.Paint.Style.STROKE
             strokeWidth = stroke
-            // Только углы: без постоянной линии по контуру, между бликами кромки нет совсем
-            shader = Specular.cornerRim(w, h, look.highlightStrength, rim = 0f)
+            // Только углы: общий кэшированный Shader для всех иконок одного размера
+            shader = cachedCornerRim(w, h, look.highlightStrength)
         }
         IconHighlight.FULL -> android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             style = android.graphics.Paint.Style.STROKE
@@ -310,7 +345,7 @@ internal class IconPainter(
         }
     }
     private val gloss: android.graphics.Paint? = if (look.highlight == IconHighlight.CORNERS) {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { shader = Specular.innerGloss(w, h, look.highlightStrength) }
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { shader = cachedInnerGloss(w, h, look.highlightStrength) }
     } else null
     private val dst = android.graphics.RectF(0f, 0f, w, h)
 
@@ -400,7 +435,7 @@ fun AppIconImage(
         wallLiquid != null
     val drawBackground = !onTile && !clearLiveGlass
     val key = look?.let { "${it.cacheKey}|$iconShape|${px.toInt()}x${px.toInt()}|$drawBackground" }
-    // Готовый растр рендерится в фоне (одним потоком по очереди): при прокрутке меню приложений главный поток
+    // Готовый растр рендерится в фоне: при прокрутке меню приложений главный поток
     // не ждёт видеокарту ради каждого нового значка. Пока растра нет, значок рисуется контуром, как раньше
     // Растр хранится вместе со своим ключом вида. Состояние produceState переживает смену ключа, и раньше
     // после смены темы значок на сетке стола видел «растр уже есть» и навсегда оставался в старом стиле
@@ -409,10 +444,13 @@ fun AppIconImage(
         if (value?.first == k) return@produceState
         IconBitmaps.get(k)?.let { value = k to it; return@produceState }
         val l = look ?: return@produceState
+        // PolygonShape переиспользует изменяемый Path. Пока мы копируем контур, другой
+        // createOutline не должен его менять (SkPathBuilder::addRaw падает в native).
+        // Общие Shape остаются на UI-потоке, каждый рендер получает отдельный снимок.
+        val outline = shape.createOutline(androidx.compose.ui.geometry.Size(px, px), androidx.compose.ui.unit.LayoutDirection.Ltr, density)
+        val path = Path().apply { addOutline(outline) }.asAndroidPath()
         val bitmap = kotlinx.coroutines.withContext(IconBitmaps.renderDispatcher) {
             IconBitmaps.get(k) ?: run {
-                val outline = shape.createOutline(androidx.compose.ui.geometry.Size(px, px), androidx.compose.ui.unit.LayoutDirection.Ltr, density)
-                val path = Path().apply { addOutline(outline) }.asAndroidPath()
                 val painter = IconPainter(l, px, px, with(density) { 1.dp.toPx() }, drawBackground)
                 IconBitmaps.render(px.toInt(), px.toInt()) { painter.draw(it, path) }?.also { IconBitmaps.put(k, it) }
             }
@@ -423,39 +461,35 @@ fun AppIconImage(
     val ready = rendered?.takeIf { it.first == key }?.second
 
     val isCornerShape = shape is androidx.compose.foundation.shape.CornerBasedShape
-    val clearPlateMod = if (clearLiveGlass && wallLiquid != null) {
-        val m = px.coerceAtLeast(1f)
-        val band = with(density) { 18.dp.toPx() }
-        val shift = with(density) { 10.dp.toPx() }
-        val rim = with(density) { 3.5.dp.toPx() }
-        val hl = settings.glassHighlightStrength.coerceIn(0.3f, 1.4f)
+    val clearPlateMod = if (clearLiveGlass) {
         val highlightOn = settings.glassIconHighlight != IconHighlight.OFF
-        // Библиотека liquid умеет SDF только для CornerBasedShape; для произвольных фигур (цветок, печенье,
-        // клевер, ContinuousSquircle и др.) без clip и edge=0 она рисовала полностью квадратную рамку!
-        val liquidShape = when {
-            isCornerShape -> shape
-            iconShape == IconShape.CONTINUOUS -> RoundedCornerShape(percent = 28)
-            else -> CircleShape
-        }
         val glintsBaseRim = when {
             settings.glassIconHighlight == IconHighlight.FULL -> (0.48f * settings.glassHighlightStrength).coerceIn(0f, 0.8f)
-            !isCornerShape -> (0.24f * settings.glassHighlightStrength).coerceIn(0.06f, 0.45f)
-            else -> 0f
+            else -> (0.22f * settings.glassHighlightStrength).coerceIn(0.08f, 0.42f)
+        }
+        // Лёгкая 120 FPS стеклянная подложка без тяжёлого per-icon RenderEffect (раньше 30 иконок
+        // с .liquid(wallLiquid) создавали 30 GPU RenderEffect-проходов на каждый кадр и вызывали лаги!)
+        val glassGrad = if (dark) {
+            androidx.compose.ui.graphics.Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.22f),
+                    Color(0xFF141822).copy(alpha = 0.26f),
+                    Color.White.copy(alpha = 0.12f),
+                ),
+            )
+        } else {
+            androidx.compose.ui.graphics.Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.46f),
+                    Color.White.copy(alpha = 0.24f),
+                    Color.White.copy(alpha = 0.34f),
+                ),
+            )
         }
         Modifier
             .fillMaxSize()
-            .then(if (!isCornerShape) Modifier.clip(shape) else Modifier)
-            .liquid(wallLiquid) {
-                this.shape = liquidShape
-                frost = 0.dp
-                refraction = (band / m).coerceIn(0.08f, 0.45f)
-                curve = (shift / m).coerceIn(0.04f, 0.40f)
-                edge = if (isCornerShape && highlightOn) (rim / m * hl).coerceIn(0.01f, 0.18f) else 0f
-                dispersion = 0.22f
-                saturation = 1.12f
-                contrast = 1.06f
-                tint = (if (dark) Color(0xFF14161E) else Color.White).copy(alpha = if (dark) 0.18f else 0.24f)
-            }
+            .clip(shape)
+            .background(glassGrad)
             .then(
                 if (highlightOn) {
                     Modifier.cornerGlints(
@@ -468,6 +502,9 @@ fun AppIconImage(
     } else null
 
     val iconDrawMod = Modifier.drawWithCache {
+        if (ready != null && pressMorph == null) {
+            return@drawWithCache onDrawBehind { drawImage(ready) }
+        }
         val path = Path().apply { addOutline(shape.createOutline(this@drawWithCache.size, layoutDirection, this@drawWithCache)) }.asAndroidPath()
         val w = this.size.width
         val h = this.size.height
@@ -519,10 +556,26 @@ fun AppIconImage(
             }
         }
         if (badge > 0) {
-            // Expressive: счётчик цветом акцента с каймой, выступает за угол значка, как значок M3 Badge
+            // Expressive: счётчик цветом акцента с каймой; Liquid Glass: стеклянная рубиновая капля с бликами
             val accentBadge = spec.accentChrome
+            val glassBadge = spec.glass
             val ac = com.example.expressivelauncher.ui.theme.accentColors()
-            Box(
+            val badgeMod = if (glassBadge) {
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(size * 0.06f, -size * 0.06f)
+                    .size(size * 0.34f)
+                    .clip(CircleShape)
+                    .background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            listOf(
+                                Color(0xFFFF5A52).copy(alpha = 0.86f),
+                                Color(0xFFD92B24).copy(alpha = 0.78f),
+                            ),
+                        ),
+                    )
+                    .cornerGlints(CircleShape, strength = 0.95f, baseRim = 0.34f)
+            } else {
                 Modifier
                     .align(Alignment.TopEnd)
                     // Счётчик выступает за угол, как значок M3, но лишь настолько, чтобы его не срезали
@@ -533,18 +586,23 @@ fun AppIconImage(
                     .background(if (accentBadge) ac.field else colors.error)
                     .padding(if (accentBadge) size * 0.03f else 0.dp)
                     .clip(CircleShape)
-                    .background(if (accentBadge) ac.pill else colors.error),
-                contentAlignment = Alignment.Center,
-            ) {
+                    .background(if (accentBadge) ac.pill else colors.error)
+            }
+            Box(badgeMod, contentAlignment = Alignment.Center) {
                 // Высота строки = размер шрифта и центрирование по ней: иначе цифра наследовала высоту строки
                 // bodyLarge (24 sp) и сидела в кружке заметно ниже центра
                 val fs = (size.value * 0.16f).sp
                 Text(
                     if (badge > 9) "9+" else badge.toString(),
-                    color = if (accentBadge) ac.onPill else colors.onError,
+                    color = when {
+                        glassBadge -> Color.White
+                        accentBadge -> ac.onPill
+                        else -> colors.onError
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontSize = fs,
                         lineHeight = fs,
+                        shadow = if (glassBadge) Shadow(Color.Black.copy(alpha = 0.35f), blurRadius = 3f) else null,
                         lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
                             androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
                             androidx.compose.ui.text.style.LineHeightStyle.Trim.Both,

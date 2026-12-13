@@ -22,6 +22,15 @@ object RecentApps {
         keys = raw.split('\n').filter { it.isNotBlank() }
     }
 
+    fun suggestions(apps: List<AppInfo>, recent: List<String>, limit: Int): List<AppInfo> {
+        val byKey = apps.associateBy { it.key }
+        return suggestionKeys(byKey.keys, recent, limit).map(byKey::getValue)
+    }
+
+    // Ключ содержит профиль. Фильтруем историю по текущей вкладке до заполнения пустых мест.
+    internal fun suggestionKeys(visible: Set<String>, recent: List<String>, limit: Int): List<String> =
+        (recent.asSequence().filter { it in visible } + visible.asSequence()).distinct().take(limit).toList()
+
     fun record(context: Context, key: String) {
         load(context)
         keys = (listOf(key) + keys.filter { it != key }).take(MAX)

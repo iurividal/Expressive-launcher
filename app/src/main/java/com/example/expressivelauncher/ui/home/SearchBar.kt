@@ -157,6 +157,7 @@ fun PixelSearchBar(
     onLaunchApp: (AppInfo, Rect?) -> Unit,
     modifier: Modifier,
     onLongSearch: (() -> Unit)? = null,
+    trailingAi: (@Composable () -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val s = LocalSettings.current
@@ -224,7 +225,13 @@ fun PixelSearchBar(
                 modifier = Modifier.weight(1f).padding(start = 12.dp),
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
+            var placedAiInSlot = false
             for (id in s.searchButtons) key(id) {
+                if (trailingAi != null && id == SearchTool.AI_MODE.id) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) { trailingAi() }
+                    placedAiInSlot = true
+                    continue
+                }
                 val tool = SearchTool.of(id)
                 val app = if (tool == null && id.startsWith(APP_PREFIX)) appMap[id.removePrefix(APP_PREFIX)] else null
                 if (tool != null) {
@@ -239,6 +246,9 @@ fun PixelSearchBar(
                         modifier = Modifier.onGloballyPositioned { bounds[0] = it.boundsInRoot() },
                     ) { AppIconImage(app, 30.dp, showBadge = false) }
                 }
+            }
+            if (trailingAi != null && !placedAiInSlot) {
+                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) { trailingAi() }
             }
             }
         }

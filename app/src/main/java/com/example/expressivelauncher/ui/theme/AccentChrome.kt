@@ -17,8 +17,8 @@ import com.materialkolor.hct.Hct
  * `primaryContainer` бывает то тёмным, то «неоновым». Насыщенность ограничена, тона фиксированы, поэтому
  * пары «цвет / цвет на нём» всегда контрастны, а светлая и тёмная темы явно различаются.
  *
- * Светлая: тёмная насыщенная панель (тон 20), светлые элементы (тон 92), кнопки тона 40, фон меню тона 40.
- * Тёмная: тёмная панель (тон 17), глубокие элементы (тон 30) со светлым текстом, светлая «таблетка» (тон 88),
+ * Светлая: тёмная насыщенная панель (тон 20), светлые элементы (тон 92), кнопки тона 40, фон меню тона 88.
+ * Тёмная: тёмная панель (тон 16), глубокие элементы (тон 34) со светлым текстом, светлая «таблетка» (тон 86),
  * почти чёрный фон меню с оттенком акцента.
  */
 @Immutable
@@ -61,7 +61,7 @@ fun accentColorsFor(primary: Color, dark: Boolean): AccentColors {
     fun t(tone: Int, chroma: Double = c) = Color(Hct.from(hue, chroma, tone.toDouble()).toInt())
     return if (dark) AccentColors(
         panel = t(16, c * 0.5), onPanel = t(92, c * 0.3),
-        field = t(46), onField = t(96, c * 0.2),
+        field = t(34, c * 0.82), onField = t(96, c * 0.2),
         pill = t(86, c * 0.5), onPill = t(15),
         sheet = t(7, c * 0.35), onSheet = t(92, c * 0.2),
         segment = t(26, c * 0.6), onSegment = t(90, c * 0.3),
@@ -71,9 +71,9 @@ fun accentColorsFor(primary: Color, dark: Boolean): AccentColors {
         panel = t(20), onPanel = t(92, c * 0.6),
         field = t(92, c * 0.6), onField = t(15),
         pill = t(40), onPill = Color.White,
-        sheet = t(40), onSheet = Color.White,
-        segment = t(85, c * 0.6), onSegment = t(15),
-        thumb = t(92, c * 0.6), onThumb = t(20),
+        sheet = t(88, c * 0.46), onSheet = t(13, c * 0.42),
+        segment = t(96, c * 0.25), onSegment = t(15),
+        thumb = t(32), onThumb = Color.White,
         dark = false,
     )
 }

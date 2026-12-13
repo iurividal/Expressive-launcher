@@ -26,6 +26,7 @@ class SettingsStore(context: Context) {
     fun exportJson(): org.json.JSONObject {
         val o = org.json.JSONObject()
         for ((k, v) in prefs.all) {
+            if (k == "aiApiKey") continue // Никогда не выгружаем приватный API-ключ в файл резервной копии
             val typed = when (v) {
                 is Boolean -> org.json.JSONObject().put("b", v)
                 is Int -> org.json.JSONObject().put("i", v)
@@ -68,6 +69,10 @@ class SettingsStore(context: Context) {
         val fgMigrated = prefs.getBoolean("themedIconFgMigrated", false)
         return Settings(
             style = enumOf("style", defaultStyle),
+            glassFluidity = prefs.getFloat(
+                "glassFluidityV2",
+                prefs.getFloat("glassFluidity", 1f).takeUnless { it == 1f } ?: d.glassFluidity,
+            ).coerceIn(0.3f, 3f),
             glassOpacity = prefs.getFloat("glassOpacity", d.glassOpacity),
             // Раньше был переключатель «стеклянные значки»: включённый становится прозрачным стилем
             glassIconStyle = enumOf("glassIconStyle", if (prefs.getBoolean("glassIcons", false)) GlassIconStyle.CLEAR else d.glassIconStyle),
@@ -111,10 +116,20 @@ class SettingsStore(context: Context) {
             iconTheme = prefs.getString("iconTheme", d.iconTheme) ?: "",
             iconThemeMask = prefs.getBoolean("iconThemeMask", d.iconThemeMask),
             launchAnimation = prefs.getBoolean("launchAnimation", d.launchAnimation),
+            launchAnimStyle = enumOf("launchAnimStyle", d.launchAnimStyle),
+            launchCornerPreset = enumOf("launchCornerPreset", d.launchCornerPreset),
+            ignoreSystemAnimSpeed = prefs.getBoolean("ignoreSystemAnimSpeed", d.ignoreSystemAnimSpeed),
             animSpeed = prefs.getFloat("animSpeed", d.animSpeed),
             animBounce = prefs.getFloat("animBounce", d.animBounce),
             pageTransition = enumOf("pageTransition", d.pageTransition),
             wakeWave = prefs.getBoolean("wakeWave", d.wakeWave),
+            homeOpenAnim = if (prefs.contains("homeOpenAnim")) {
+                enumOf("homeOpenAnim", d.homeOpenAnim)
+            } else {
+                if (prefs.getBoolean("wakeWave", d.wakeWave)) HomeOpenAnim.PIXEL else HomeOpenAnim.OFF
+            },
+            homeMenuStyle = enumOf("homeMenuStyle", d.homeMenuStyle),
+            showWorkTabs = prefs.getBoolean("showWorkTabs", d.showWorkTabs),
             liteOnPowerSave = prefs.getBoolean("liteOnPowerSave", d.liteOnPowerSave),
             blurStrength = prefs.getFloat("blurStrength", d.blurStrength),
             language = enumOf("language", d.language),
@@ -133,6 +148,7 @@ class SettingsStore(context: Context) {
             searchGoogle = prefs.getBoolean("searchGoogle", d.searchGoogle),
             searchButtons = prefs.getString("searchButtons", null)?.let { v -> v.split('|').filter { it.isNotEmpty() } } ?: d.searchButtons,
             lockLayout = prefs.getBoolean("lockLayout", d.lockLayout),
+            autoAddNewApps = prefs.getBoolean("autoAddNewApps", d.autoAddNewApps),
             wallpaperDim = prefs.getFloat("wallpaperDim", d.wallpaperDim),
             showPageIndicator = prefs.getBoolean("showPageIndicator", d.showPageIndicator),
             drawerStyle = enumOf("drawerStyle", d.drawerStyle),
@@ -152,7 +168,7 @@ class SettingsStore(context: Context) {
                 enabled = prefs.getBoolean("lockEnabled", false),
                 face = enumOf("lockFace", d.lockScreen.face),
                 width = prefs.getFloat("lockWidth", 1f).coerceIn(0.6f, 1.2f),
-                height = prefs.getFloat("lockHeight", d.lockScreen.height).coerceIn(0.7f, 3.2f),
+                height = prefs.getFloat("lockHeight", d.lockScreen.height).coerceIn(0.7f, LOCK_CLOCK_GLASS_MAX_HEIGHT),
                 depth = prefs.getFloat("lockDepth", d.lockScreen.depth).coerceIn(0.5f, 1.9f),
                 roundness = prefs.getFloat("lockRoundness", d.lockScreen.roundness).coerceIn(0f, 1f),
                 date = prefs.getBoolean("lockDate", true),
@@ -167,6 +183,9 @@ class SettingsStore(context: Context) {
                 fingerprintOffsetY = prefs.getFloat("lockFpOffsetY", d.lockScreen.fingerprintOffsetY).coerceIn(-36f, 240f),
                 notificationsPosition = prefs.getFloat("lockNotifPos", d.lockScreen.notificationsPosition).coerceIn(0f, 1f),
                 useAccent = prefs.getBoolean("lockAccent", false),
+                clockColor = prefs.getInt("lockClockColor", 0),
+                clockOpacity = prefs.getFloat("lockClockOpacity", d.lockScreen.clockOpacity).coerceIn(0f, 1f),
+                clockBlur = prefs.getFloat("lockClockBlur", d.lockScreen.clockBlur).coerceIn(0f, 1f),
                 leftShortcut = enumOf("lockLeftShortcut", d.lockScreen.leftShortcut),
                 rightShortcut = enumOf("lockRightShortcut", d.lockScreen.rightShortcut),
             ),
@@ -182,12 +201,28 @@ class SettingsStore(context: Context) {
             closeAnimScale = prefs.getFloat("closeAnimScale", d.closeAnimScale),
             debugSlowLaunch = prefs.getBoolean("debugSlowLaunch", d.debugSlowLaunch),
             searchEngine = prefs.getInt("searchEngine", d.searchEngine),
+            aiAssistantEnabled = prefs.getBoolean("aiAssistantEnabled", d.aiAssistantEnabled),
+            aiCharacterStyle = enumOf("aiCharacterStyle", d.aiCharacterStyle),
+            aiVoiceAutoSpeak = prefs.getBoolean("aiVoiceAutoSpeak", d.aiVoiceAutoSpeak),
+            aiAutoListenOnOpen = prefs.getBoolean("aiAutoListenOnOpen", d.aiAutoListenOnOpen),
+            aiWakeWordEnabled = if (prefs.getBoolean("aiWakeWordOptInMigrated", false)) {
+                prefs.getBoolean("aiWakeWordEnabled", false)
+            } else false,
+            aiButtonPlacement = enumOf("aiButtonPlacement", d.aiButtonPlacement),
+            aiVoiceName = prefs.getString("aiVoiceName", d.aiVoiceName) ?: "",
+            aiShareAppList = prefs.getBoolean("aiShareAppList", d.aiShareAppList),
+            aiProvider = enumOf("aiProvider", d.aiProvider),
+            aiWorkerUrl = prefs.getString("aiWorkerUrl", d.aiWorkerUrl) ?: "",
+            aiApiBaseUrl = prefs.getString("aiApiBaseUrl", d.aiApiBaseUrl) ?: "",
+            aiApiKey = prefs.getString("aiApiKey", d.aiApiKey) ?: "",
+            aiApiModel = prefs.getString("aiApiModel", d.aiApiModel) ?: "",
         )
     }
 
     private fun save(s: Settings) {
         prefs.edit()
             .putString("style", s.style.name)
+            .putFloat("glassFluidityV2", s.glassFluidity)
             .putFloat("glassOpacity", s.glassOpacity)
             .putString("glassIconStyle", s.glassIconStyle.name)
             .putString("glassIconHighlight", s.glassIconHighlight.name)
@@ -231,10 +266,16 @@ class SettingsStore(context: Context) {
             .putString("iconTheme", s.iconTheme)
             .putBoolean("iconThemeMask", s.iconThemeMask)
             .putBoolean("launchAnimation", s.launchAnimation)
+            .putString("launchAnimStyle", s.launchAnimStyle.name)
+            .putString("launchCornerPreset", s.launchCornerPreset.name)
+            .putBoolean("ignoreSystemAnimSpeed", s.ignoreSystemAnimSpeed)
             .putFloat("animSpeed", s.animSpeed)
             .putFloat("animBounce", s.animBounce)
             .putString("pageTransition", s.pageTransition.name)
-            .putBoolean("wakeWave", s.wakeWave)
+            .putBoolean("wakeWave", s.homeOpenAnim != HomeOpenAnim.OFF)
+            .putString("homeOpenAnim", s.homeOpenAnim.name)
+            .putString("homeMenuStyle", s.homeMenuStyle.name)
+            .putBoolean("showWorkTabs", s.showWorkTabs)
             .putBoolean("liteOnPowerSave", s.liteOnPowerSave)
             .putFloat("blurStrength", s.blurStrength)
             .putString("language", s.language.name)
@@ -254,6 +295,7 @@ class SettingsStore(context: Context) {
             .putBoolean("searchGoogle", s.searchGoogle)
             .putString("searchButtons", s.searchButtons.joinToString("|"))
             .putBoolean("lockLayout", s.lockLayout)
+            .putBoolean("autoAddNewApps", s.autoAddNewApps)
             .putFloat("wallpaperDim", s.wallpaperDim)
             .putBoolean("showPageIndicator", s.showPageIndicator)
             .putString("drawerStyle", s.drawerStyle.name)
@@ -287,6 +329,9 @@ class SettingsStore(context: Context) {
             .putFloat("lockFpOffsetY", s.lockScreen.fingerprintOffsetY)
             .putFloat("lockNotifPos", s.lockScreen.notificationsPosition)
             .putBoolean("lockAccent", s.lockScreen.useAccent)
+            .putInt("lockClockColor", s.lockScreen.clockColor)
+            .putFloat("lockClockOpacity", s.lockScreen.clockOpacity)
+            .putFloat("lockClockBlur", s.lockScreen.clockBlur)
             .putString("lockLeftShortcut", s.lockScreen.leftShortcut.name)
             .putString("lockRightShortcut", s.lockScreen.rightShortcut.name)
             .putString("swipeUp", s.swipeUp.name)
@@ -301,6 +346,20 @@ class SettingsStore(context: Context) {
             .putFloat("closeAnimScale", s.closeAnimScale)
             .putBoolean("debugSlowLaunch", s.debugSlowLaunch)
             .putInt("searchEngine", s.searchEngine)
+            .putBoolean("aiAssistantEnabled", s.aiAssistantEnabled)
+            .putString("aiCharacterStyle", s.aiCharacterStyle.name)
+            .putBoolean("aiVoiceAutoSpeak", s.aiVoiceAutoSpeak)
+            .putBoolean("aiAutoListenOnOpen", s.aiAutoListenOnOpen)
+            .putBoolean("aiWakeWordEnabled", s.aiWakeWordEnabled)
+            .putBoolean("aiWakeWordOptInMigrated", true)
+            .putString("aiButtonPlacement", s.aiButtonPlacement.name)
+            .putString("aiVoiceName", s.aiVoiceName)
+            .putBoolean("aiShareAppList", s.aiShareAppList)
+            .putString("aiProvider", s.aiProvider.name)
+            .putString("aiWorkerUrl", s.aiWorkerUrl)
+            .putString("aiApiBaseUrl", s.aiApiBaseUrl)
+            .putString("aiApiKey", s.aiApiKey)
+            .putString("aiApiModel", s.aiApiModel)
             .apply()
     }
 }

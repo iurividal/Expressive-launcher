@@ -66,10 +66,19 @@ abstract class LoadedIconTheme(val filter: AppFilter) {
     /** Значок приложения из темы либо null. Файловая тема дополнительно ищет по имени пакета. */
     open fun iconFor(pkg: String, cls: String): Drawable? = filter.drawableFor(pkg, cls)?.let(::drawable)
 
+    /** Все доступные имена значков в теме (для выбора отдельного значка приложения). */
+    open fun allDrawables(): List<String> = filter.components.values.distinct().sorted()
+
+    /** Рекомендуемое имя значка для конкретного приложения, если оно есть в appfilter. */
+    fun suggestedDrawable(pkg: String, cls: String): String? = filter.drawableFor(pkg, cls)
+
     val hasShapeTreatment: Boolean get() = filter.backs.isNotEmpty() || filter.mask != null || filter.upon != null
 }
 
 private class PackTheme(private val pkg: String, private val res: Resources, filter: AppFilter) : LoadedIconTheme(filter) {
+    @Volatile
+    private var cachedDrawables: List<String>? = null
+
     @Suppress("DiscouragedApi")
     override fun drawable(name: String): Drawable? = runCatching {
         val id = res.getIdentifier(name, "drawable", pkg).takeIf { it != 0 }
@@ -77,6 +86,38 @@ private class PackTheme(private val pkg: String, private val res: Resources, fil
             ?: return null
         res.getDrawableForDensity(id, DisplayMetrics.DENSITY_XXXHIGH, null)
     }.getOrNull()
+
+    @Suppress("DiscouragedApi")
+    override fun allDrawables(): List<String> {
+        cachedDrawables?.let { return it }
+        val names = LinkedHashSet<String>()
+        runCatching {
+            val xmlId = res.getIdentifier("drawable", "xml", pkg)
+            if (xmlId != 0) {
+                res.getXml(xmlId).use { p -> parseDrawableXml(p, names) }
+            } else {
+                res.assets.open("drawable.xml").use { inp ->
+                    val p = Xml.newPullParser()
+                    p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                    p.setInput(inp, null)
+                    parseDrawableXml(p, names)
+                }
+            }
+        }
+        names.addAll(filter.components.values)
+        val sorted = names.filter { it.isNotBlank() }.sortedBy { it.lowercase() }
+        cachedDrawables = sorted
+        return sorted
+    }
+
+    private fun parseDrawableXml(p: XmlPullParser, out: MutableCollection<String>) {
+        while (p.eventType != XmlPullParser.END_DOCUMENT) {
+            if (p.eventType == XmlPullParser.START_TAG && p.name == "item") {
+                p.getAttributeValue(null, "drawable")?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            }
+            p.next()
+        }
+    }
 }
 
 private class FileTheme(private val dir: File, private val res: Resources, filter: AppFilter) : LoadedIconTheme(filter) {
@@ -98,6 +139,9 @@ private class FileTheme(private val dir: File, private val res: Resources, filte
 
     override fun iconFor(pkg: String, cls: String): Drawable? =
         super.iconFor(pkg, cls) ?: drawable("$pkg/$cls".replace('/', '_')) ?: drawable(pkg)
+
+    override fun allDrawables(): List<String> =
+        files.values.map { it.nameWithoutExtension }.distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
 
     private companion object {
         const val MAX_ICON_PX = 384

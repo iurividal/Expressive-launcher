@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -30,8 +31,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     private val la = app as LauncherApp
     val repo = la.repo
     val widgets = la.widgets
+    /** Ожидающий подтверждения/настройки виджет: живёт в ViewModel, чтобы не потеряться при пересоздании Activity (например, при выборе фото в галерее). */
+    var pendingWidget: PendingWidgetState? = null
     private val settingsStore = la.settings
     private val layout = la.layout
+    private val autoAddPrefs = app.getSharedPreferences("auto_add_state", android.content.Context.MODE_PRIVATE)
 
     val settings: StateFlow<Settings> = settingsStore.state
     val items: StateFlow<List<HomeItem>> = layout.items
@@ -49,15 +53,20 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            settings.map { Triple(it.columns, it.rows, it.dockCount) }.distinctUntilChanged().collect { (c, r, d) ->
+            settings.map { Triple(it.columns, it.rows, it.dockCount) }.distinctUntilChanged().drop(1).collect { (c, r, d) ->
                 layout.update { GridLogic.compactPages(GridLogic.refit(it, c, r, d)) }
                 syncClock()
             }
         }
         viewModelScope.launch {
             repo.loaded.first { it }
-            if (!layout.seeded) { seedDefaults(); layout.seeded = true }
-            settings.map { it.clockStyle }.distinctUntilChanged().collect { syncClock() }
+            val existing = layout.seeded || layout.hasSavedLayout
+            if (!layout.seeded) {
+                if (!existing) seedDefaults()
+                layout.seeded = true
+            }
+            if (!existing) syncClock()
+            settings.map { it.clockStyle }.distinctUntilChanged().drop(1).collect { syncClock() }
         }
         viewModelScope.launch {
             settings.map { it.iconTheme }.distinctUntilChanged().collect(repo::setIconTheme)
@@ -73,13 +82,57 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         // Приложения могли удалить, пока лаунчер не работал: при каждом обновлении списка сверяем с ним раскладку
         viewModelScope.launch {
             repo.loaded.first { it }
-            repo.apps.collect { reconcile() }
+            repo.apps.collect { apps ->
+                reconcile()
+                handleAutoAddNewApps(apps)
+            }
+        }
+        // При включении автодобавления фиксируем текущие установленные приложения, чтобы добавлять только новые
+        viewModelScope.launch {
+            repo.loaded.first { it }
+            settings.map { it.autoAddNewApps }.distinctUntilChanged().collect { enabled ->
+                if (enabled) snapshotKnownApps(repo.apps.value)
+            }
         }
     }
 
-    private companion object {
-        const val SETTLE_AFTER_BOOT_MS = 3 * 60 * 1000L
+    private fun snapshotKnownApps(apps: List<AppInfo>) {
+        if (apps.isEmpty()) return
+        val keys = apps.mapTo(HashSet(apps.size)) { it.key }
+        autoAddPrefs.edit()
+            .putBoolean("known_init", true)
+            .putStringSet("known_keys", keys)
+            .apply()
     }
+
+    private fun handleAutoAddNewApps(apps: List<AppInfo>) {
+        if (apps.isEmpty()) return
+        val currentKeys = apps.mapTo(HashSet(apps.size)) { it.key }
+        if (!autoAddPrefs.getBoolean("known_init", false)) {
+            autoAddPrefs.edit()
+                .putBoolean("known_init", true)
+                .putStringSet("known_keys", currentKeys)
+                .apply()
+            return
+        }
+        val prevKnown = autoAddPrefs.getStringSet("known_keys", emptySet()) ?: emptySet()
+        if (settings.value.autoAddNewApps) {
+            val added = apps.filter { it.key !in prevKnown && !isOnHome(it.key) }
+            if (added.isNotEmpty()) addApps(added)
+        }
+        if (prevKnown != currentKeys) {
+            autoAddPrefs.edit().putStringSet("known_keys", currentKeys).apply()
+        }
+    }
+
+    data class PendingWidgetState(
+        val id: Int,
+        val info: android.appwidget.AppWidgetProviderInfo,
+        val spanX: Int,
+        val spanY: Int,
+        val page: Int,
+        val pinRequest: android.content.pm.LauncherApps.PinItemRequest? = null,
+    )
 
     private fun clockHeight(style: ClockStyle) = if (style == ClockStyle.COMPACT) 1 else 2
 
@@ -105,7 +158,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         val cleaned = withContext(Dispatchers.Default) {
             GridLogic.reconcile(current, installed, repo::isPackageGone)
         }
-        if (cleaned != current) layout.update { GridLogic.compactPages(cleaned) }
+        if (cleaned != current) layout.update { if (it == current) GridLogic.compactPages(cleaned) else it }
         reconcileWidgets()
     }
 
@@ -130,15 +183,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         val (dead, known) = withContext(Dispatchers.Default) {
             val dead = HashSet<String>()
             val known = HashMap<String, String>()
-            // Виджеты из прежних версий не помнят поставщика: узнаём его, пока виджет жив. Если он уже мёртв и
-            // с момента загрузки системы прошло достаточно времени, чтобы приложения успели подняться, то это
-            // осиротевший идентификатор (например, после восстановления из резервной копии)
-            val settled = android.os.SystemClock.elapsedRealtime() > SETTLE_AFTER_BOOT_MS
+            // У старых записей поставщик может отсутствовать. Заполняем его, когда Android снова отдаёт виджет.
             for (w in list) {
                 val info = widgets.info(w.widgetId)
                 when {
                     info != null -> if (w.provider.isEmpty()) known[w.id] = providerKey(info)
-                    w.provider.isEmpty() -> if (settled) dead += w.id
                     providerGone(w.provider) -> dead += w.id
                 }
             }
@@ -411,6 +460,18 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (full) com.example.expressivelauncher.ui.components.LauncherToast.show(getApplication<Application>().getString(R.string.dock_full))
     }
 
+    private val pendingPinnedWidget = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
+    val pinnedWidgetId: StateFlow<Int?> = pendingPinnedWidget
+
+    fun addPinnedWidget(widgetId: Int, info: android.appwidget.AppWidgetProviderInfo, w: Int, h: Int) {
+        addWidget(widgetId, info, w, h, page = 0)
+        pendingPinnedWidget.value = widgetId
+    }
+
+    fun acknowledgePinnedWidget(widgetId: Int) {
+        pendingPinnedWidget.compareAndSet(widgetId, null)
+    }
+
     fun addWidget(widgetId: Int, info: android.appwidget.AppWidgetProviderInfo, w: Int, h: Int, page: Int) {
         val s = settings.value
         val provider = providerKey(info)
@@ -491,6 +552,66 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         layout.update { emptyList() }
         seedDefaults()
         syncClock()
+    }
+
+    /** Создаёт папку из списка ключей приложений; уже лежащие отдельно на столе значки переносятся в папку. */
+    fun createFolder(title: String, appKeys: List<String>, large: Boolean = false, page: Int = 0): HomeItem? {
+        val unique = appKeys.distinct()
+        if (unique.size < 2) return null
+        val s = settings.value
+        val w = if (large && s.columns >= 2 && s.rows >= 2) 2 else 1
+        val h = if (large && s.columns >= 2 && s.rows >= 2) 2 else 1
+        var created: HomeItem? = null
+        layout.update { list ->
+            val cleaned = list.filterNot { it.type == ItemType.APP && !it.inDock && it.appKey in unique }
+            val (p, x, y) = GridLogic.findFree(cleaned, s.columns, s.rows, w, h, startPage = page.coerceAtLeast(0))
+            val folder = HomeItem(
+                id = newId(),
+                type = ItemType.FOLDER,
+                page = p,
+                x = x,
+                y = y,
+                w = w,
+                h = h,
+                title = title.trim(),
+                children = unique,
+            )
+            created = folder
+            GridLogic.compactPages(cleaned + folder)
+        }
+        return created
+    }
+
+    /** Добавляет приложение в свободный слот дока. Возвращает false, если док заполнен. */
+    fun addAppToDock(app: AppInfo): Boolean {
+        val s = settings.value
+        var ok = false
+        layout.update { list ->
+            val existing = list.firstOrNull { it.type == ItemType.APP && it.appKey == app.key }
+            if (existing != null && existing.inDock) {
+                ok = true
+                return@update list
+            }
+            val free = GridLogic.nearestFree(list, HomeItem.DOCK, 0, 0, 1, 1, s.dockCount, 1, existing?.id)
+                ?: return@update list
+            ok = true
+            val base = if (existing != null) list.filterNot { it.id == existing.id } else list
+            GridLogic.compactPages(base + HomeItem(existing?.id ?: newId(), ItemType.APP, HomeItem.DOCK, free.first, 0, appKey = app.key))
+        }
+        return ok
+    }
+
+    /** Восстанавливает снимок настроек и раскладки (для отмены действий Kumo). */
+    fun restoreSnapshot(savedSettings: Settings, savedItems: List<HomeItem>, deleteWidgetIds: List<Int> = emptyList()) {
+        deleteWidgetIds.forEach(widgets::delete)
+        settingsStore.update { savedSettings }
+        layout.update { savedItems }
+        syncClock()
+    }
+
+    /** Атомарно обновляет раскладку рабочего стола (например, при авто-сортировке через Kumo). */
+    fun updateLayout(transform: (List<HomeItem>) -> List<HomeItem>) {
+        layout.update { GridLogic.compactPages(transform(it)) }
     }
 
     fun flushLayout() = layout.flush()

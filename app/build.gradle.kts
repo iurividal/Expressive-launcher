@@ -1,7 +1,17 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.isFile) f.inputStream().use(::load)
+}
+val aiWorkerUrl = (localProps.getProperty("ai.worker.url")
+    ?: System.getenv("EXPRESSIVE_AI_WORKER_URL")
+    ?: "").trim().replace("\"", "\\\"")
 
 android {
     namespace = "com.example.expressivelauncher"
@@ -13,8 +23,10 @@ android {
         targetSdk = 36
         // versionCode обязательно расти: иначе часть установщиков не ставит APK поверх уже
         // установленной версии и пишет «Приложение не установлено»
-        versionCode = 8
-        versionName = "1.4"
+        versionCode = 14
+        versionName = "1.5"
+
+        buildConfigField("String", "AI_WORKER_URL", "\"$aiWorkerUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -38,7 +50,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Подпись отладочным ключом: оптимизированную сборку можно поставить поверх отладочной, не теряя раскладку
+            // Подпись отладочным ключом: оптимизированную сборку ставится поверх релизов с тем же ключом без удаления данных
             signingConfig = signingConfigs.getByName("debug")
         }
         // Отладочная сборка ставится рядом с обычной как отдельное приложение (как у Expressive Keyboard)
@@ -57,7 +69,7 @@ android {
         buildConfig = true
     }
     androidResources {
-        localeFilters += listOf("en", "ru")
+        localeFilters += listOf("en", "ru", "de", "es", "fr")
     }
 }
 

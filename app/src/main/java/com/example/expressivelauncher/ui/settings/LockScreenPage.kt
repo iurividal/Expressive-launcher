@@ -106,6 +106,7 @@ internal fun LockScreenPage(vm: LauncherViewModel, actions: HomeActions) {
             LockUnlockStyle.FINGERPRINT to stringResource(R.string.lock_style_fingerprint),
             LockUnlockStyle.LOCK to stringResource(R.string.lock_style_lock),
             LockUnlockStyle.PILL to stringResource(R.string.lock_style_pill),
+            LockUnlockStyle.SWIPE_ONLY to stringResource(R.string.lock_style_swipe_only),
             LockUnlockStyle.SYSTEM to stringResource(R.string.lock_style_system),
         )
         ChoiceItem(
@@ -117,22 +118,22 @@ internal fun LockScreenPage(vm: LauncherViewModel, actions: HomeActions) {
         ) {
             update { current -> current.copy(unlockStyle = it) }
         }
-        if (lock.unlockStyle != LockUnlockStyle.SYSTEM) {
-            if (lock.enabled) {
-                val a11yLive = GestureAccessibilityService.instance != null
-                val a11yEnabledInSettings = Permissions.hasAccessibility(context)
-                val overAppsHint = when {
-                    a11yLive -> stringResource(R.string.lock_over_apps_active)
-                    a11yEnabledInSettings -> stringResource(R.string.lock_over_apps_reconnect)
-                    else -> stringResource(R.string.lock_over_apps_hint)
-                }
-                ActionItem(
-                    Icons.Rounded.Lock,
-                    stringResource(R.string.lock_over_apps),
-                    overAppsHint,
-                    onClick = actions::openAccessibilitySettings,
-                )
+        if (lock.enabled && lock.unlockStyle != LockUnlockStyle.SYSTEM) {
+            val a11yLive = GestureAccessibilityService.instance != null
+            val a11yEnabledInSettings = Permissions.hasAccessibility(context)
+            val overAppsHint = when {
+                a11yLive -> stringResource(R.string.lock_over_apps_active)
+                a11yEnabledInSettings -> stringResource(R.string.lock_over_apps_reconnect)
+                else -> stringResource(R.string.lock_over_apps_hint)
             }
+            ActionItem(
+                Icons.Rounded.Lock,
+                stringResource(R.string.lock_over_apps),
+                overAppsHint,
+                onClick = actions::openAccessibilitySettings,
+            )
+        }
+        if (lock.unlockStyle.hasButton) {
             ToggleItem(
                 Icons.Rounded.Fingerprint,
                 stringResource(R.string.lock_unlock_shape),
@@ -216,7 +217,10 @@ internal fun LockScreenPage(vm: LauncherViewModel, actions: HomeActions) {
         SliderItem(Icons.Rounded.SwapHoriz, stringResource(R.string.lock_clock_width), lock.width, 0.6f..1.2f, format) {
             update { current -> current.copy(width = it) }
         }
-        SliderItem(Icons.Rounded.Height, stringResource(R.string.lock_clock_height), lock.height, 0.7f..3.2f, format) {
+        val maximumHeight = if (lock.face == LockClockFace.LIQUID)
+            com.example.expressivelauncher.data.LOCK_CLOCK_GLASS_MAX_HEIGHT
+        else com.example.expressivelauncher.data.LOCK_CLOCK_DEFAULT_MAX_HEIGHT
+        SliderItem(Icons.Rounded.Height, stringResource(R.string.lock_clock_height), lock.height, 0.7f..maximumHeight, format) {
             update { current -> current.copy(height = it) }
         }
         SliderItem(Icons.Rounded.FormatBold, stringResource(R.string.lock_clock_depth), lock.depth, 0.5f..1.9f, format) {
@@ -225,8 +229,10 @@ internal fun LockScreenPage(vm: LauncherViewModel, actions: HomeActions) {
         SliderItem(Icons.Rounded.RoundedCorner, stringResource(R.string.lock_clock_roundness), lock.roundness, 0f..1f, format) {
             update { current -> current.copy(roundness = it) }
         }
-        ToggleItem(Icons.Rounded.Palette, stringResource(R.string.lock_accent), null, lock.useAccent) {
-            update { current -> current.copy(useAccent = it) }
+        GroupItem {
+            androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.padding(16.dp)) {
+                ClockColorControls(lock) { next -> update { next } }
+            }
         }
     }
     SettingsSection(stringResource(R.string.lock_widgets)) {

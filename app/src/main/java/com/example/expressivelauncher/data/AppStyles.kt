@@ -20,11 +20,16 @@ data class AppStyle(
     val hideLabel: Boolean = false,
     val themedBackground: Int? = null,
     val themedForeground: Int? = null,
+    /** Идентификатор набора значков (pack:... / file:...) для отдельной иконки этого приложения. */
+    val iconPackId: String? = null,
+    /** Имя ресурса/файла значка внутри [iconPackId]. */
+    val iconDrawable: String? = null,
 ) {
     val isDefault: Boolean
         get() = shape == null && scale == 1f && tileWidthScale == 1f && tileHeightScale == 1f &&
             label.isNullOrBlank() && !hideLabel &&
-            themedBackground == null && themedForeground == null
+            themedBackground == null && themedForeground == null &&
+            iconPackId.isNullOrBlank() && iconDrawable.isNullOrBlank()
 }
 
 /** Настройки вида приложений по ключу приложения. Состояние Compose: изменения сразу видны на столе и в меню. */
@@ -48,11 +53,27 @@ object AppStyles {
                 hideLabel = json.optBoolean("hideLabel", false),
                 themedBackground = json.optInt("themedBackground").takeUnless { json.isNull("themedBackground") },
                 themedForeground = json.optInt("themedForeground").takeUnless { json.isNull("themedForeground") },
+                iconPackId = json.optString("iconPackId").takeIf { it.isNotBlank() },
+                iconDrawable = json.optString("iconDrawable").takeIf { it.isNotBlank() },
             )
         }
     }
 
     fun of(key: String): AppStyle? = map[key]
+
+    fun snapshotAll(): Map<String, AppStyle?> = map.toMap()
+
+    /** Сбрасывает индивидуальные формы значков (при глобальной смене формы через Kumo). */
+    fun clearCustomShapes(context: Context): Map<String, AppStyle?> {
+        val before = HashMap<String, AppStyle?>()
+        for ((key, style) in map.toList()) {
+            if (style.shape != null) {
+                before[key] = style
+                set(context, key, style.copy(shape = null))
+            }
+        }
+        return before
+    }
 
     fun set(context: Context, key: String, style: AppStyle) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -70,6 +91,8 @@ object AppStyles {
                 put("hideLabel", style.hideLabel)
                 style.themedBackground?.let { put("themedBackground", it) }
                 style.themedForeground?.let { put("themedForeground", it) }
+                style.iconPackId?.takeIf { it.isNotBlank() }?.let { put("iconPackId", it) }
+                style.iconDrawable?.takeIf { it.isNotBlank() }?.let { put("iconDrawable", it) }
             }.toString())
         }
         prefs.apply()

@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.luminance
 import com.example.expressivelauncher.ui.components.WakeWave
 import androidx.compose.ui.graphics.toArgb
 import com.example.expressivelauncher.ui.components.bouncyClickable
+import com.example.expressivelauncher.ui.components.homeDeckMotion
 import com.example.expressivelauncher.ui.components.homeItemMotion
 import com.example.expressivelauncher.ui.components.staggerIn
 import android.content.Context
@@ -72,6 +73,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -87,6 +89,7 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -242,16 +245,18 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             }
         }
     }
-    // Когда значок возвращается из приложения, волна не нужна: стол должен стоять ровно, значок садится на своё место.
+    // Когда значок возвращается из приложения, анимация открытия не нужна: стол должен стоять ровно, значок садится на своё место.
     // Взводим прямо в композиции: иначе один кадр значки успели бы показаться на месте и дёрнулись
     val runWave = remember(wakeCount) {
-        val on = settings.wakeWave && !fx.lite && !portal.active
-        if (on) wave.arm()
+        val style = settings.homeOpenAnim
+        val on = style != com.example.expressivelauncher.data.HomeOpenAnim.OFF && !fx.lite && !portal.active
+        if (on) wave.arm(style)
         on
     }
     LaunchedEffect(wakeCount) {
         if (!runWave) return@LaunchedEffect
-        androidx.compose.animation.core.animate(0f, 1f, animationSpec = androidx.compose.animation.core.tween((WakeWave.TOTAL_MS / fx.speed).toInt(), easing = androidx.compose.animation.core.LinearEasing)) { v, _ -> wave.time = v }
+        val dur = (wave.durationMs() / fx.speed).toInt().coerceAtLeast(120)
+        androidx.compose.animation.core.animate(0f, 1f, animationSpec = androidx.compose.animation.core.tween(dur, easing = androidx.compose.animation.core.LinearEasing)) { v, _ -> wave.time = v }
     }
     val colorScheme = MaterialTheme.colorScheme
 
@@ -263,19 +268,76 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
     var showHomeMenu by remember { mutableStateOf<Offset?>(null) }
     var editMode by remember { mutableStateOf(false) }
     var showPlusMenu by remember { mutableStateOf(false) }
-    var showAppLibrary by remember { mutableStateOf(false) }
     var showWidgets by remember { mutableStateOf(false) }
     var showWallpaperSheet by remember { mutableStateOf(false) }
     /** Виджет, вокруг которого показана рамка изменения размера. */
     var resizeId by remember { mutableStateOf<String?>(null) }
     var searchRequest by remember { mutableIntStateOf(0) }
+    var aiBadgeBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    val aiHost = remember {
+        object : com.example.expressivelauncher.ai.AiHostBridge {
+            var pageProvider: () -> Int = { 0 }
+            var drawerOpener: () -> Unit = {}
+            var widgetsOpener: () -> Unit = {}
+            var wallpaperOpener: () -> Unit = {}
+            var appLauncher: (AppInfo) -> Unit = {}
+            var pageNavigator: (Int) -> Unit = {}
+            override val currentPage: Int get() = pageProvider()
+            override fun openDrawer() = drawerOpener()
+            override fun openWidgetPicker() = widgetsOpener()
+            override fun openWallpaperSheet() = wallpaperOpener()
+            override fun launchApp(app: AppInfo) = appLauncher(app)
+            override fun navigateToPage(page: Int) = pageNavigator(page)
+        }
+    }
+    val ai = remember(vm, actions) {
+        com.example.expressivelauncher.ai.AssistantController(context, scope, vm, actions, aiHost)
+    }
+    val wakeDetector = remember(context, ai) {
+        com.example.expressivelauncher.ai.WakeWordDetector(context) { trailingCmd ->
+            haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
+            ai.openAssistant(
+                autoListen = trailingCmd.isEmpty(),
+                initialCommand = trailingCmd.ifEmpty { null },
+            )
+        }
+    }
+    fun openKumo() {
+        wakeDetector.stop()
+        ai.openAssistant()
+    }
+    DisposableEffect(ai, wakeDetector) {
+        onDispose {
+            wakeDetector.stop()
+            ai.release()
+        }
+    }
+    LaunchedEffect(settings.aiAssistantEnabled) {
+        if (!settings.aiAssistantEnabled) {
+            ai.closeAssistant()
+            geometry.controls.remove("ai_badge")
+        }
+    }
+    LaunchedEffect(actions.assistSignal) {
+        if (actions.assistSignal > 0 && liveSettings.aiAssistantEnabled) {
+            openFolderId = null
+            showHomeMenu = null
+            if (drawer.isOpen) drawer.animateTo(0f, spatial)
+            wakeDetector.stop()
+            ai.openAssistant(autoListen = true)
+        }
+    }
 
-    // Стол размывается под папкой, листами и меню стола; при удержании приложения/виджета размытие идёт на самой панели меню
+    // Стол размывается под папкой, листами, нижним меню стола и ассистентом Kumo.
+    // Компактное меню рабочего стола (Lawnchair) фон и обои за собой не размывает — размывается только сама панель
     val accentBlurAll = themeSpec.accentChrome && settings.blurEverywhere
+    val isCompactHomeMenu = showHomeMenu != null && !themeSpec.glass &&
+        settings.homeMenuStyle == com.example.expressivelauncher.data.HomeMenuStyle.LAWNCHAIR
     val overlayTarget = when {
         openFolderId != null -> 1f
+        ai.open -> if (ai.chatExpanded) 0.72f else 0.08f
         themeSpec.accentChrome && (showWidgets || showWallpaperSheet) -> 1f
-        accentBlurAll && (showHomeMenu != null || AppCustomize.app != null) -> 1f
+        accentBlurAll && ((showHomeMenu != null && !isCompactHomeMenu) || AppCustomize.app != null) -> 1f
         else -> 0f
     }
     val overlayBlur by animateFloatAsState(overlayTarget, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "overlayBlur")
@@ -293,6 +355,14 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
     // Временная страница на время перетаскивания: состояние читается внутри лямбды,
     // иначе начало переноса перекомпоновывало бы весь экран
     val pagerState = rememberPagerState { pageCount + if (drag.item != null) 1 else 0 }
+    val pinnedWidgetId by vm.pinnedWidgetId.collectAsState()
+    val pinnedWidget = pinnedWidgetId?.let { id -> items.firstOrNull { it.widgetId == id } }
+    LaunchedEffect(pinnedWidget) {
+        pinnedWidget?.let {
+            pagerState.scrollToPage(it.page)
+            vm.acknowledgePinnedWidget(it.widgetId)
+        }
+    }
     var pagingActive by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.isScrollInProgress || abs(pagerState.currentPageOffsetFraction) > 0.008f }
@@ -322,9 +392,14 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
         drawer.animateTo(1f, spatial)
     }
     // Пружины перехода следуют настройкам; уже идущая анимация подхватит новые на следующем развороте
+    portal.animStyle = settings.launchAnimStyle
+    portal.cornerPreset = settings.launchCornerPreset
     portal.specs = launchSpecs(
         expressive = settings.motion == com.example.expressivelauncher.data.MotionStyle.EXPRESSIVE,
-        fx = fx, closeScale = settings.closeAnimScale, slow = settings.debugSlowLaunch,
+        fx = fx,
+        closeScale = settings.closeAnimScale,
+        slow = settings.debugSlowLaunch,
+        style = settings.launchAnimStyle,
     )
     // Выход из композиции (смена конфигурации, уничтожение активности): ни одного скрытого значка не остаётся
     DisposableEffect(portal) { onDispose { portal.reset() } }
@@ -418,8 +493,9 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             tileColor = look?.tileBackground,
         )
     }
-    // Сворачивание окна и скрытие портала привязаны к жизненному циклу синхронно:
-    // иначе отложенный LaunchedEffect(hiddenSignal) срабатывал ПОСЛЕ onResume и блокировал запуск приложений
+    // Сворачивание окна и скрытие портала привязаны к жизненному циклу синхронно через хуки:
+    // без дублирующего LaunchedEffect(resumeSignal), который мог сработать на следующем кадре после
+    // быстрого повторного открытия приложения и свернуть только что запущенное окно!
     DisposableEffect(actions, portal) {
         actions.resumeHook = { portal.onResumed(actions.pauseCount) }
         actions.hiddenHook = { portal.onHidden() }
@@ -428,10 +504,18 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             actions.hiddenHook = null
         }
     }
-    // Запасной путь, если активность вернулась раньше, чем стол зарегистрировал хук
-    val resumeSignal = actions.resumeSignal
-    LaunchedEffect(resumeSignal) {
-        if (resumeSignal > 0) portal.onResumed(actions.pauseCount)
+    androidx.compose.runtime.SideEffect {
+        aiHost.pageProvider = { pagerState.currentPage }
+        aiHost.drawerOpener = { openDrawer(false) }
+        aiHost.widgetsOpener = { showWidgets = true }
+        aiHost.wallpaperOpener = { showWallpaperSheet = true }
+        aiHost.appLauncher = { app -> launch(app, null) }
+        aiHost.pageNavigator = { p ->
+            scope.launch {
+                val clamped = p.coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
+                pagerState.animateScrollToPage(clamped)
+            }
+        }
     }
 
     // Соседи расступаются, если палец задержался над занятой клеткой: при быстром проносе над сеткой значки стоят на месте
@@ -552,7 +636,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        if (drawer.progress > 0.02f || menu != null || openFolderId != null || showHomeMenu != null || showPlusMenu || showAppLibrary || showWidgets || showWallpaperSheet || AppCustomize.app != null) {
+                        if (ai.open || drawer.progress > 0.02f || menu != null || openFolderId != null || showHomeMenu != null || showPlusMenu || showWidgets || showWallpaperSheet || AppCustomize.app != null) {
                             return@awaitEachGesture
                         }
                         val hit = geometry.hitTest(down.position)?.takeIf { it.type != ItemType.WIDGET } ?: return@awaitEachGesture
@@ -572,7 +656,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                     var lastEmptyTap = 0L
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        if (drawer.progress > 0.02f || menu != null || openFolderId != null || showHomeMenu != null || showPlusMenu || showAppLibrary || showWidgets || showWallpaperSheet || AppCustomize.app != null) {
+                        if (ai.open || drawer.progress > 0.02f || menu != null || openFolderId != null || showHomeMenu != null || showPlusMenu || showWidgets || showWallpaperSheet || AppCustomize.app != null) {
                             return@awaitEachGesture
                         }
                         val framed = resizeId?.let { id -> geometry.items.firstOrNull { it.id == id } }
@@ -585,8 +669,8 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                             resizeId = null
                             return@awaitEachGesture
                         }
-                        val target = geometry.hitTest(down.position)
-                        val onControl = target == null && geometry.isOnControl(down.position)
+                        val onControl = geometry.isOnControl(down.position)
+                        val target = if (onControl) null else geometry.hitTest(down.position)
                         val slop = viewConfiguration.touchSlop
 
                         // Фаза 1: ждём долгое нажатие, отпускание или сдвиг
@@ -636,7 +720,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                                 target == null -> {
                                     if (now - lastEmptyTap < 320) {
                                         lastEmptyTap = 0
-                                        actions.perform(liveSettings.doubleTap, { openDrawer() }, { openDrawer(true) })
+                                        actions.perform(liveSettings.doubleTap, { openDrawer() }, { openDrawer(true) }, ::openKumo)
                                     } else lastEmptyTap = now
                                 }
                                 target.type == ItemType.APP -> launch(
@@ -698,7 +782,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                             if (follow) {
                                 drawer.settle(velocity, spatial, openThreshold = 0.3f)
                             } else if (abs(totalY) > slop * 4 && (totalY < 0) == up) {
-                                actions.perform(action, { openDrawer() }, { openDrawer(true) })
+                                actions.perform(action, { openDrawer() }, { openDrawer(true) }, ::openKumo)
                             }
                             return@awaitEachGesture
                         }
@@ -719,13 +803,12 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                             haptics.play(HapticKind.HEAVY, HapticGroup.TOUCH)
                             if (target == null) {
                                 // В Liquid Glass зажатие пустого места включает режим редактирования iOS 26 («+» и «Готово»);
-                                // в Expressive и Lite остаётся оригинальное меню рабочего стола HomeMenu!
+                                // если раскладка заблокирована — сразу раскрываем меню «+», чтобы настройки всегда были под рукой.
                                 if (themeSpec.glass) {
-                                    // Сначала захватываем снимок стола, затем показываем «+» и «Готово»: фон виден с 1-го кадра!
                                     scope.launch {
-                                        if (liveCanRefractHome) homeBackdrop.captureFresh()
+                                        if (liveCanRefractHome) runCatching { homeBackdrop.captureFresh() }
                                         editMode = true
-                                        showPlusMenu = false
+                                        showPlusMenu = liveSettings.lockLayout
                                     }
                                 } else {
                                     showHomeMenu = down.position
@@ -913,11 +996,41 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                         }
                     }
                 }
-                // В Liquid Glass точки показываются вместо пилюли «Поиск» во время листания; в Expressive/Lite — обычный PageIndicator
-                if (settings.showPageIndicator && (!themeSpec.glass || (!settings.showSearchPill && pagingActive)) && pageCount > 1) {
-                    Box(Modifier.launchRecede(portal, scaleBy = 0f)) { PageIndicator(pagerState.currentPage, pageCount) }
+                // Размещение кнопки вызова Кумо по выбору пользователя:
+                // SEARCH_BAR (в строке поиска — по умолчанию), FLOATING_CORNER (поверх стола справа над доком — НЕ сдвигает сетку!),
+                // PAGE_INDICATOR (рядом с точками страниц, НЕ сдвигая сами точки от центра!) или HIDDEN.
+                val aiPlacement = settings.aiButtonPlacement
+                val drawerClosed by remember(drawer) { derivedStateOf { drawer.progress == 0f } }
+                val aiIdleOk = showDesktopPlugin && drawerClosed && !portal.active && openFolderId == null && !showWidgets && !showWallpaperSheet
+                val canShowInSearchBar = settings.aiAssistantEnabled && aiPlacement == com.example.expressivelauncher.data.AiButtonPlacement.SEARCH_BAR && settings.showSearchPill
+                val showIndicatorDots = settings.showPageIndicator && (!themeSpec.glass || (!settings.showSearchPill && pagingActive)) && pageCount > 1
+                val showAiBesideIndicator = settings.aiAssistantEnabled &&
+                    aiPlacement == com.example.expressivelauncher.data.AiButtonPlacement.PAGE_INDICATOR &&
+                    (!themeSpec.glass || !settings.showSearchPill)
+                if (showIndicatorDots || showAiBesideIndicator) {
+                    Box(Modifier.fillMaxWidth().launchRecede(portal, scaleBy = 0f)) {
+                        PageIndicator(
+                            current = pagerState.currentPage,
+                            count = pageCount,
+                            showDots = showIndicatorDots,
+                            trailing = if (showAiBesideIndicator) {
+                                {
+                                    com.example.expressivelauncher.ui.assistant.AssistantDockBadge(
+                                        controller = ai,
+                                        animateIdle = aiIdleOk,
+                                        badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.INDICATOR,
+                                        onPositioned = {
+                                            aiBadgeBounds = it
+                                            geometry.controls["ai_badge"] = it
+                                        },
+                                        onClick = ::openKumo,
+                                    )
+                                }
+                            } else null,
+                        )
+                    }
                 }
-                Box(Modifier.launchDim(portal, blur = inWindowBlur)) {
+                Box(Modifier.homeDeckMotion(wave).launchDim(portal, blur = inWindowBlur)) {
                     BottomDeck(
                         items = items,
                         appMap = appMap,
@@ -934,9 +1047,41 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                         currentPage = pagerState.currentPage,
                         pageCount = pageCount,
                         onSearch = { openDrawer(search = true) },
-                        onLongSearch = { showAppLibrary = true },
+                        onLongSearch = {
+                            openDrawer(search = !themeSpec.glass)
+                        },
                         onApps = { openDrawer() },
                         onLaunchApp = { app, rect -> launch(app, rect) },
+                        searchBarAiBadge = if (canShowInSearchBar && !themeSpec.glass) {
+                            {
+                                com.example.expressivelauncher.ui.assistant.AssistantDockBadge(
+                                    controller = ai,
+                                    animateIdle = aiIdleOk,
+                                    badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.SEARCH_BAR,
+                                    onPositioned = {
+                                        aiBadgeBounds = it
+                                        geometry.controls["ai_badge"] = it
+                                    },
+                                    onClick = ::openKumo,
+                                )
+                            }
+                        } else null,
+                        liquidAiBadge = if (themeSpec.glass && settings.showSearchPill && settings.aiAssistantEnabled &&
+                            (aiPlacement == com.example.expressivelauncher.data.AiButtonPlacement.SEARCH_BAR || aiPlacement == com.example.expressivelauncher.data.AiButtonPlacement.PAGE_INDICATOR)
+                        ) {
+                            {
+                                com.example.expressivelauncher.ui.assistant.AssistantDockBadge(
+                                    controller = ai,
+                                    animateIdle = aiIdleOk,
+                                    badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.INDICATOR,
+                                    onPositioned = {
+                                        aiBadgeBounds = it
+                                        geometry.controls["ai_badge"] = it
+                                    },
+                                    onClick = ::openKumo,
+                                )
+                            }
+                        } else null,
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -1021,12 +1166,13 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                         {
                             menu = null
                             scope.launch {
-                                if (canRefractHome) homeBackdrop.captureFresh()
+                                if (canRefractHome) runCatching { homeBackdrop.captureFresh() }
                                 editMode = true
                                 showPlusMenu = false
                             }
                         }
                     } else null,
+                    onConfigureWidget = actions::reconfigureWidget,
                 )
             }
 
@@ -1062,24 +1208,54 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 WallpaperSheet(vm, onDismiss = { showWallpaperSheet = false }, onSystemPicker = { showWallpaperSheet = false; actions.pickWallpaper() })
             }
 
-            // Удерживаем снимок живым всё время editMode (перенос значка не сбрасывает фон «+» и «Готово»)
-            // и обновляем атомарно при смене страницы или состава значков — без мигания пустым стеклом
-            if (editMode && canRefractHome) {
+            // ---------- Меню пустого места ----------
+            var lastHomeMenuAnchor by remember { mutableStateOf(Offset.Zero) }
+            showHomeMenu?.let { lastHomeMenuAnchor = it }
+            val captureForHomeMenu = showHomeMenu != null && themeSpec.accentChrome && settings.blurEverywhere && blurOn
+            if (captureForHomeMenu) {
                 DisposableEffect(homeBackdrop) {
                     homeBackdrop.attach()
                     onDispose { homeBackdrop.detach() }
                 }
             }
-            LaunchedEffect(editMode, canRefractHome, pagerState.currentPage, items, drag.active) {
-                if (editMode && canRefractHome && !drag.active) homeBackdrop.captureFresh()
+            LaunchedEffect(captureForHomeMenu, showHomeMenu) {
+                if (captureForHomeMenu) homeBackdrop.captureFresh()
             }
-            // ---------- Режим редактирования рабочего стола («+» и «Готово», скриншоты 5 и 6) ----------
+            AnimatedVisibility(
+                visible = showHomeMenu != null,
+                enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+                exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+            ) {
+                HomeMenu(
+                    vm = vm,
+                    anchor = lastHomeMenuAnchor,
+                    onDismiss = { showHomeMenu = null },
+                    onWidgets = { showHomeMenu = null; showWidgets = true },
+                    onWallpaper = { showHomeMenu = null; showWallpaperSheet = true },
+                    onApps = { showHomeMenu = null; openDrawer() },
+                    onSettings = { showHomeMenu = null; actions.openSettings() },
+                )
+            }
+            }
+        }
+
+        // Удерживаем снимок живым всё время editMode (перенос значка не сбрасывает фон «+» и «Готово»)
+        // и размещаем оверлей ВНЕ .pointerInput стола, чтобы касания по «+» и «Готово» никогда не перехватывались сеткой
+        if (editMode && canRefractHome) {
+            DisposableEffect(homeBackdrop) {
+                homeBackdrop.attach()
+                onDispose { homeBackdrop.detach() }
+            }
+        }
+        LaunchedEffect(editMode, canRefractHome, pagerState.currentPage, items, drag.active) {
+            if (editMode && canRefractHome && !drag.active) runCatching { homeBackdrop.captureFresh() }
+        }
+        CompositionLocalProvider(LocalBackdrop provides homeBackdrop) {
             AnimatedVisibility(
                 visible = editMode && !drag.active,
                 enter = fadeIn(tween(190)) + slideInVertically(androidx.compose.animation.core.spring(0.76f, 380f)) { -it / 3 },
                 exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 3 },
             ) {
-                // Наследуем LocalBackdrop = homeBackdrop: «+», «Готово» и меню «+» преломляют И обои, И значки приложений под собой!
                 HomeEditOverlay(
                     plusOpen = showPlusMenu,
                     onTogglePlus = { showPlusMenu = !showPlusMenu },
@@ -1090,21 +1266,6 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                     onWallpaper = { showPlusMenu = false; editMode = false; showWallpaperSheet = true },
                     geometry = geometry,
                 )
-            }
-
-            // ---------- Меню пустого места ----------
-            AnimatedVisibility(
-                visible = showHomeMenu != null,
-                enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
-                exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
-            ) {
-                HomeMenu(
-                    onDismiss = { showHomeMenu = null },
-                    onWidgets = { showHomeMenu = null; showWidgets = true },
-                    onWallpaper = { showHomeMenu = null; showWallpaperSheet = true },
-                    onSettings = { showHomeMenu = null; actions.openSettings() },
-                )
-            }
             }
         }
 
@@ -1123,11 +1284,34 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 .padding(top = 8.dp),
         )
 
+        // ---------- Назад ----------
+        // Обработчик всегда включён: на самом столе «Назад» ничего не закрывает. Без этого система
+        // завершала активность, и лаунчер на мгновение закрывался (или падал, если он не был домашним)
+        BackHandler {
+            when {
+                AppCustomize.app != null -> AppCustomize.app = null
+                showWallpaperSheet -> showWallpaperSheet = false
+                showPlusMenu -> showPlusMenu = false
+                editMode -> { editMode = false; resizeId = null }
+                menu != null -> menu = null
+                drawerMenu != null -> drawerMenu = null
+                drawerPicked.isNotEmpty() -> drawerPicked = emptySet()
+                showHomeMenu != null -> showHomeMenu = null
+                showWidgets -> showWidgets = false
+                openFolderId != null -> openFolderId = null
+                drawer.progress > 0f -> drawer.animateTo(0f, spatial)
+                selection.active -> selection.clear()
+                pagerState.currentPage != 0 -> scope.launch { pagerState.animateScrollToPage(0) }
+                // Уже на первом экране: остаёмся на столе
+                else -> Unit
+            }
+        }
+
         // ---------- Шторка ----------
         // Меню держим в композиции: его первое построение на старте жеста давало заметный рывок.
         // Закрытое меню не рисуется (прозрачно и за пределами экрана) и не получает касаний.
         val appsLoaded by repo.loaded.collectAsState()
-        if (appsLoaded) {
+        if (appsLoaded || apps.isNotEmpty()) {
             AppDrawer(
                 vm = vm,
                 drawer = drawer,
@@ -1171,12 +1355,15 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             snapshotFlow {
                 val s = liveSettings
                 val under = if (glassTheme) drawer.progress else maxOf(drawer.progress, overlayBlur)
-                // Expressive: «Размытие везде» размывает фон под меню стола и настройкой значка;
-                // для меню приложений/виджетов размытие рисуется на самой панели меню
+                // Expressive: «Размытие везде» размывает фон под нижним меню стола и настройкой значка;
+                // для компактного меню стола и меню приложений размытие рисуется только на самой панели
+                val compactHome = showHomeMenu != null && !glassTheme &&
+                    s.homeMenuStyle == com.example.expressivelauncher.data.HomeMenuStyle.LAWNCHAIR
                 val menus = themeSpec.accentChrome && s.blurEverywhere &&
-                    (showHomeMenu != null || AppCustomize.app != null)
+                    ((showHomeMenu != null && !compactHome) || AppCustomize.app != null)
                 val sheets = !glassTheme && (showWidgets || (themeSpec.accentChrome && showWallpaperSheet))
                 if (!s.blurBackground || s.blurStrength <= 0f) 0
+                else if (ai.open && !ai.chatExpanded) (4f * s.blurStrength).roundToInt()
                 else if (under > 0.06f || sheets || menus) (40f * s.blurStrength).roundToInt() else 0
             }.collect { step ->
                 actions.setBlur(step)
@@ -1267,55 +1454,13 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                     showWidgets = false
                     val cellWDp = with(density) { (geometry.cellW).toDp().value }.coerceAtLeast(40f)
                     val cellHDp = with(density) { (geometry.cellH).toDp().value }.coerceAtLeast(40f)
-                    val w = ceil(info.minWidth / density.density / cellWDp).toInt().coerceIn(1, settings.columns)
-                    val h = ceil(info.minHeight / density.density / cellHDp).toInt().coerceIn(1, settings.rows)
+                    val w = (if (Build.VERSION.SDK_INT >= 31 && info.targetCellWidth > 0) info.targetCellWidth
+                        else ceil(info.minWidth / density.density / cellWDp).toInt()).coerceIn(1, settings.columns)
+                    val h = (if (Build.VERSION.SDK_INT >= 31 && info.targetCellHeight > 0) info.targetCellHeight
+                        else ceil(info.minHeight / density.density / cellHDp).toInt()).coerceIn(1, settings.rows)
                     actions.addWidget(info, w, h, pagerState.currentPage)
                 },
             )
-        }
-
-        // ---------- Библиотека приложений по зажатию «Поиск» (скриншот 4) ----------
-        AnimatedVisibility(
-            visible = showAppLibrary,
-            // Фон мягко проявляется, а содержимое библиотеки появляется пружиной изнутри
-            // (поиск «капает» сверху, категории выплывают волной — см. AppLibraryOverlay)
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(150)),
-        ) {
-            AppLibraryOverlay(
-                apps = apps.filter { it.key !in settings.hiddenApps },
-                onDismiss = { showAppLibrary = false },
-                onLaunch = { app, rect ->
-                    showAppLibrary = false
-                    launch(app, rect)
-                },
-                onMenu = { app, rect ->
-                    showAppLibrary = false
-                    drawerMenu = DrawerMenuTarget(app, rect)
-                },
-            )
-        }
-
-        // ---------- Назад ----------
-        // Обработчик всегда включён: на самом столе «Назад» ничего не закрывает. Без этого система
-        // завершала активность, и лаунчер на мгновение закрывался (или падал, если он не был домашним)
-        BackHandler {
-            when {
-                showPlusMenu -> showPlusMenu = false
-                editMode -> { editMode = false; resizeId = null }
-                showAppLibrary -> showAppLibrary = false
-                menu != null -> menu = null
-                drawerMenu != null -> drawerMenu = null
-                drawerPicked.isNotEmpty() -> drawerPicked = emptySet()
-                showHomeMenu != null -> showHomeMenu = null
-                showWidgets -> showWidgets = false
-                openFolderId != null -> openFolderId = null
-                drawer.progress > 0f -> drawer.animateTo(0f, spatial)
-                selection.active -> selection.clear()
-                pagerState.currentPage != 0 -> scope.launch { pagerState.animateScrollToPage(0) }
-                // Уже на первом экране: остаёмся на столе
-                else -> Unit
-            }
         }
 
         // Обои плывут вслед за страницами; цвет значков строки состояния зависит от того, что под ней
@@ -1336,20 +1481,108 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             }.collect { com.example.expressivelauncher.ui.components.WallpaperBlur.parallax = it }
         }
         val drawerVisible by remember { derivedStateOf { drawer.progress > 0.5f } }
-        val libraryVisible = themeSpec.glass && (drawerVisible || showAppLibrary)
-        val overSurface = drawerVisible || showWidgets || libraryVisible
-        LaunchedEffect(overSurface, libraryVisible) { actions.setOverSurface(overSurface, forceLightIcons = libraryVisible) }
+        val overSurface = drawerVisible || showWallpaperSheet
+        LaunchedEffect(overSurface) { actions.setOverSurface(overSurface) }
 
         val desktopUnobstructed by remember {
             derivedStateOf {
-                drawer.progress == 0f && !portal.active && !showWidgets && !showWallpaperSheet && !showAppLibrary &&
+                !ai.open && drawer.progress == 0f && !portal.active && !showWidgets && !showWallpaperSheet &&
                     !editMode && openFolderId == null && showHomeMenu == null && menu == null &&
                     AppCustomize.app == null && !drag.active
+            }
+        }
+        // Голосовой вызов «Кумо»: работает ТОЛЬКО пока пользователь на рабочем столе (ON_RESUME..ON_PAUSE),
+        // при уходе в приложение или блокировке экрана микрофон полностью освобождается (0% расхода батареи).
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        var homeResumed by remember { mutableStateOf(true) }
+        DisposableEffect(lifecycleOwner) {
+            val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+                when (ev) {
+                    androidx.lifecycle.Lifecycle.Event.ON_RESUME -> homeResumed = true
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
+                        homeResumed = false
+                        wakeDetector.stop()
+                    }
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(obs)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+        }
+        val wakeActive = homeResumed && showDesktopPlugin && desktopUnobstructed &&
+            settings.aiAssistantEnabled && settings.aiWakeWordEnabled && !ai.open
+        LaunchedEffect(wakeActive) {
+            if (wakeActive) wakeDetector.start() else wakeDetector.stop()
+        }
+        LaunchedEffect(settings.aiButtonPlacement) {
+            if (settings.aiButtonPlacement == com.example.expressivelauncher.data.AiButtonPlacement.HIDDEN) {
+                aiBadgeBounds = androidx.compose.ui.geometry.Rect.Zero
+                geometry.controls.remove("ai_badge")
             }
         }
         DesktopPluginView(
             visible = showDesktopPlugin && desktopUnobstructed,
             modifier = Modifier.align(Alignment.TopEnd).padding(top = 96.dp, end = 12.dp),
+        )
+        // Плавающая кнопка Кумо «Справа над доком» — лежит ПОВЕРХ сетки (в overlay),
+        // поэтому НИКОГДА не сдвигает рабочий стол вверх ни в Liquid Glass, ни в Lite, ни в Expressive!
+        val showAiFloatingOverlay = settings.aiAssistantEnabled && desktopUnobstructed && (
+            settings.aiButtonPlacement == com.example.expressivelauncher.data.AiButtonPlacement.FLOATING_CORNER ||
+                (settings.aiButtonPlacement == com.example.expressivelauncher.data.AiButtonPlacement.SEARCH_BAR && !settings.showSearchPill)
+            )
+        if (showAiFloatingOverlay) {
+            val dockBottomDistDp = with(density) {
+                val top = geometry.dock.top
+                if (top > screenHeightPx * 0.4f) {
+                    (screenHeightPx - top).coerceAtLeast(0f).toDp() + 10.dp
+                } else {
+                    124.dp
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = dockBottomDistDp)
+                    .launchRecede(portal, scaleBy = 0f),
+            ) {
+                com.example.expressivelauncher.ui.assistant.AssistantDockBadge(
+                    controller = ai,
+                    animateIdle = showDesktopPlugin,
+                    badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.FLOATING,
+                    onPositioned = {
+                        aiBadgeBounds = it
+                        geometry.controls["ai_badge"] = it
+                    },
+                    onClick = ::openKumo,
+                )
+            }
+        }
+        // Делаем снимок стола один раз при открытии Кумо — панель «Слушаю» и карточки ИИ получают красивое мягкое размытие во всех темах!
+        val captureForAi = ai.open && (canRefractHome || (settings.blurBackground && LocalFx.current.blur))
+        if (captureForAi) {
+            DisposableEffect(homeBackdrop) {
+                homeBackdrop.attach()
+                onDispose { homeBackdrop.detach() }
+            }
+        }
+        LaunchedEffect(ai.open, captureForAi, settings.style, settings.themeMode, settings.iconShape, settings.seedColor) {
+            if (ai.open && captureForAi) {
+                kotlinx.coroutines.delay(40L)
+                homeBackdrop.captureFresh()
+            }
+        }
+        if (settings.aiAssistantEnabled) {
+            CompositionLocalProvider(LocalBackdrop provides homeBackdrop) {
+                com.example.expressivelauncher.ui.assistant.AssistantOverlay(
+                    controller = ai,
+                    badgeBounds = aiBadgeBounds,
+                    dockTopPx = geometry.dock.top,
+                )
+            }
+        }
+        com.example.expressivelauncher.ui.components.PixelUnlockOverlay(
+            wave = wave,
+            modifier = Modifier.fillMaxSize(),
         )
         LaunchPortalHost(portal)
 
@@ -1362,8 +1595,9 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 // Меню приложений сейчас закроется, поэтому окно из него уходит в центр, а не в исчезающий список
                 val launching = portal.active
                 portal.close(keepFree = false)
+                ai.closeAssistant()
                 menu = null; drawerMenu = null; showHomeMenu = null; showWidgets = false; openFolderId = null
-                showPlusMenu = false; editMode = false; showAppLibrary = false; resizeId = null
+                showPlusMenu = false; editMode = false; resizeId = null
                 drawerPicked = emptySet()
                 selection.clear()
                 drawer.animateTo(0f, spatial)
@@ -1444,7 +1678,15 @@ private fun HomeCell(
                     .border(2.dp, colors.primary.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
                 else Modifier
             )
-            .homeItemMotion(pressed, hidden, wave, order = item.x + item.y),
+            .homeItemMotion(
+                pressed = pressed,
+                hidden = hidden,
+                wave = wave,
+                order = item.x + item.y,
+                row = item.y,
+                nx = (((item.x + item.w * 0.5f) / settings.columns.coerceAtLeast(1)) - 0.5f) * 2f,
+                ny = (((item.y + item.h * 0.5f) / settings.rows.coerceAtLeast(1)) - 0.5f) * 2f,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         when (item.type) {
@@ -1466,7 +1708,7 @@ private fun HomeCell(
                 Box(volume, contentAlignment = Alignment.Center) {
                     AppCell(
                         app, width, settings.showHomeLabels && !stretched,
-                        { morph }, { portal.conceals(item.id) }, iconSize = homeAppIconSize(width, height, cellW, cellH, settings.iconScale, settings.showHomeLabels, stretched),
+                        { morph }, { portal.iconAlpha(item.id) }, iconSize = homeAppIconSize(width, height, cellW, cellH, settings.iconScale, settings.showHomeLabels, stretched),
                         look = look, onTile = stretched,
                     ) { geometry.contentHeights[item.id] = it }
                 }
@@ -1626,7 +1868,7 @@ private fun androidx.compose.ui.graphics.GraphicsLayerScope.applyPageTransition(
 @Composable
 private fun AppCell(
     app: AppInfo, cellW: androidx.compose.ui.unit.Dp, labels: Boolean,
-    morph: () -> Float, concealed: () -> Boolean, iconSize: androidx.compose.ui.unit.Dp,
+    morph: () -> Float, iconAlpha: () -> Float, iconSize: androidx.compose.ui.unit.Dp,
     look: IconLook?, onTile: Boolean, onHeight: (Int) -> Unit,
 ) {
     val s = LocalSettings.current
@@ -1636,7 +1878,7 @@ private fun AppCell(
     ) {
         // Пока окно приложения выросло из значка, скрыт только он сам: подпись остаётся на месте
         AppIconImage(
-            app, iconSize, Modifier.graphicsLayer { alpha = if (concealed()) 0f else 1f },
+            app, iconSize, Modifier.graphicsLayer { alpha = iconAlpha() },
             morph = morph, look = look, onTile = onTile,
         )
         if (labels) {
@@ -1888,6 +2130,8 @@ private fun BottomDeck(
     onLongSearch: () -> Unit,
     onApps: () -> Unit,
     onLaunchApp: (AppInfo, androidx.compose.ui.geometry.Rect?) -> Unit,
+    searchBarAiBadge: (@Composable () -> Unit)? = null,
+    liquidAiBadge: (@Composable () -> Unit)? = null,
 ) {
     val s = LocalSettings.current
     val fx = LocalFx.current
@@ -1947,7 +2191,7 @@ private fun BottomDeck(
                                             .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
                                         else Modifier
                                     )
-                                    .homeItemMotion(pressed, { drag.contains(item.id) }, wave, order = s.rows + item.x, concealed = { portal.conceals(item.id) }),
+                                    .homeItemMotion(pressed, { drag.contains(item.id) }, wave, order = s.rows + item.x, iconAlpha = { portal.iconAlpha(item.id) }),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 when (item.type) {
@@ -1998,6 +2242,7 @@ private fun BottomDeck(
                             appMap, onSearch, onApps, onLaunchApp,
                             barModifier.onGloballyPositioned { geometry.controls["search"] = it.boundsInRoot() },
                             onLongSearch = onLongSearch,
+                            trailingAi = searchBarAiBadge,
                         )
                     }
                 }
@@ -2020,19 +2265,24 @@ private fun BottomDeck(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (s.showSearchPill) {
+                // Капсула «Поиск» ВСЕГДА ровно по центру экрана: кнопка ИИ справа не сдвигает её влево!
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                if (liquidAiBadge != null) Spacer(Modifier.width(32.dp))
                 val pillShape = CircleShape
-                // В светлой теме (или на светлых обоях) капсула белая с тёмным текстом: белый текст на
-                // полупрозрачном белом стекле пропадал. На тёмных обоях остаётся прозрачное тёмное стекло
-                val lightWall = com.example.expressivelauncher.ui.LocalWallpaperLight.current
+                val lightWall = com.example.expressivelauncher.ui.lightGlassSurface()
                 com.example.expressivelauncher.ui.components.LiquidSurface(
                     shape = pillShape,
                     color = Color.White,
-                    alpha = 0.22f,
                     frosted = false,
+                    tintAlphaOverride = if (lightWall) 0.64f else 0.54f,
+                    clearTint = if (lightWall) Color.White else Color.Black,
                     shadow = false,
                     blockTouches = false,
                     modifier = Modifier
-                        .height(32.dp)
+                        .heightIn(min = 36.dp)
                         .liquidPress()
                         .onGloballyPositioned { geometry.controls["search"] = it.boundsInRoot() }
                         .clip(pillShape)
@@ -2050,10 +2300,8 @@ private fun BottomDeck(
                         ),
                 ) {
                     val pillInk = if (lightWall) Color(0xFF1C1C1E) else Color.White
-                    val pillShadow = if (lightWall) {
-                        androidx.compose.ui.graphics.Shadow(Color.White.copy(alpha = 0.65f), Offset(0f, 1f), 3f)
-                    } else {
-                        androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.50f), Offset(0f, 1f), 5f)
+                    val pillShadow = if (lightWall) null else {
+                        androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.28f), Offset(0f, 1f), 2.5f)
                     }
                     AnimatedContent(
                         targetState = showDotsInPill,
@@ -2078,19 +2326,29 @@ private fun BottomDeck(
                             }
                         } else {
                             Row(
-                                Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                Modifier.padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(Icons.Rounded.Search, null, tint = pillInk.copy(alpha = 0.94f), modifier = Modifier.size(14.dp))
+                                Icon(Icons.Rounded.Search, null, tint = pillInk.copy(alpha = 0.92f), modifier = Modifier.size(15.dp))
                                 Text(
                                     stringResource(R.string.liquid_search_pill),
-                                    style = MaterialTheme.typography.labelMedium.copy(shadow = pillShadow),
-                                    color = pillInk.copy(alpha = 0.96f),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 16.sp,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                                        letterSpacing = 0.sp,
+                                        shadow = pillShadow,
+                                    ),
+                                    color = pillInk.copy(alpha = 0.95f),
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
+                }
+                liquidAiBadge?.invoke()
                 }
             } else {
                 geometry.controls.remove("search")
@@ -2104,7 +2362,7 @@ private fun BottomDeck(
                     com.example.expressivelauncher.ui.components.LiquidSurface(
                         shape = dockShape,
                         color = Color.White,
-                        alpha = s.glassOpacity.coerceIn(0.16f, 0.42f),
+                        tintAlphaOverride = (s.glassOpacity * 0.42f).coerceIn(0.10f, 0.36f),
                         frosted = false,
                         shadow = true,
                         blockTouches = false,
@@ -2136,7 +2394,12 @@ private fun BottomDeck(
 }
 
 @Composable
-private fun PageIndicator(current: Int, count: Int) {
+private fun PageIndicator(
+    current: Int,
+    count: Int,
+    showDots: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
+) {
     val s = LocalSettings.current
     val fx = LocalFx.current
     val spec = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current
@@ -2164,26 +2427,34 @@ private fun PageIndicator(current: Int, count: Int) {
             Box(Modifier.padding(horizontal = 3.dp).size(w.dp, 8.dp).clip(CircleShape).background(dot))
         }
     }
+    // Точки страниц ВСЕГДА ровно по центру экрана: когда справа стоит маскот без круглой подложки (32–34dp),
+    // добавляем невидимый баланс слева такой же ширины, чтобы точки не смещались ни на пиксель!
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        horizontalArrangement = Arrangement.Center,
+        Modifier.fillMaxWidth().padding(vertical = 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (glass) {
-            FrostedGlass(
-                CircleShape, tint, (18f * s.blurStrength).dp,
-                Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) { dots() }
-            }
-        } else {
-            // Lite: просто точки на обоях, без подложки — как на стоковом Pixel
-            val lite = spec.lite || spec.accentChrome
-            Row(
-                (if (lite) Modifier else Modifier.clip(CircleShape).background(tint)).padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) { dots() }
+        if (showDots && trailing != null) {
+            Spacer(Modifier.width(if (spec.glass) 32.dp else 34.dp))
         }
+        if (showDots) {
+            if (glass) {
+                FrostedGlass(
+                    CircleShape, tint, (18f * s.blurStrength).dp,
+                    Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) { dots() }
+                }
+            } else {
+                // Lite: просто точки на обоях, без подложки — как на стоковом Pixel
+                val lite = spec.lite || spec.accentChrome
+                Row(
+                    (if (lite) Modifier else Modifier.clip(CircleShape).background(tint)).padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { dots() }
+            }
+        }
+        trailing?.invoke()
     }
 }
 
@@ -2457,17 +2728,17 @@ private fun EditMinusBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val spec = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current
     val cs = MaterialTheme.colorScheme
     val bg = when {
-        spec.glass -> Color(0xFFD8D8DE).copy(alpha = 0.88f)
+        spec.glass -> cs.surfaceContainerHighest.copy(alpha = 0.96f)
         spec.accentChrome -> cs.errorContainer
         else -> cs.surfaceContainerHighest
     }
     val fg = when {
-        spec.glass -> Color(0xFF1C1C1E)
+        spec.glass -> cs.onSurface
         spec.accentChrome -> cs.onErrorContainer
         else -> cs.onSurface
     }
     val borderColor = when {
-        spec.glass -> Color.White.copy(alpha = 0.9f)
+        spec.glass -> cs.outlineVariant
         spec.accentChrome -> cs.error.copy(alpha = 0.25f)
         else -> cs.outlineVariant
     }
@@ -2906,8 +3177,8 @@ private fun HomeEditOverlay(
                 visible = plusOpen,
                 enter = fadeIn(tween(160)) +
                     scaleIn(
-                        androidx.compose.animation.core.spring(dampingRatio = 0.72f, stiffness = 390f),
-                        initialScale = 0.50f,
+                        androidx.compose.animation.core.spring(dampingRatio = 0.90f, stiffness = 390f),
+                        initialScale = 0.78f,
                         transformOrigin = TransformOrigin(0.08f, 0f),
                     ),
                 exit = fadeOut(tween(140)) +
@@ -2924,11 +3195,11 @@ private fun HomeEditOverlay(
                     modifier = Modifier
                         .padding(top = 10.dp)
                         .width(236.dp)
-                        .liquidPress(),
+                        .liquidPress(draggablePanel = true),
                 ) {
                     Column(Modifier.padding(vertical = 6.dp)) {
                         PlusMenuItem(Icons.Rounded.Widgets, stringResource(R.string.home_edit_add_widget), menuInk, divider = false, onClick = onAddWidget)
-                        PlusMenuItem(Icons.Rounded.Tune, stringResource(R.string.home_edit_customize), menuInk, divider = true, onClick = onCustomize)
+                        PlusMenuItem(Icons.Rounded.Settings, stringResource(R.string.home_edit_customize), menuInk, divider = true, onClick = onCustomize)
                         PlusMenuItem(Icons.Rounded.Wallpaper, stringResource(R.string.home_edit_wallpaper), menuInk, divider = true, onClick = onWallpaper)
                     }
                 }

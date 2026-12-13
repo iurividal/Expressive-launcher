@@ -34,10 +34,10 @@ val LocalHostView = staticCompositionLocalOf<View?> { null }
 val LocalWallpaperLight = compositionLocalOf { false }
 
 /**
- * Светлая стеклянная поверхность на обоях: светлая тема или светлые обои.
- * Такие капсулы (поиск, «+», «Готово», «Отменить») — белые с тёмным текстом, как в iOS 26;
- * на тёмных обоях — тёмное стекло со светлым текстом.
+ * Светлая стеклянная поверхность: строго следует светлой/тёмной теме приложения.
+ * В тёмной теме стеклянные кнопки («+», «Готово», «Отменить» и т.д.) всегда остаются тёмными со светлым текстом,
+ * даже если на рабочем столе стоят светлые обои.
  */
 @Composable
 fun lightGlassSurface(): Boolean =
-    MaterialTheme.colorScheme.surface.luminance() >= 0.5f || LocalWallpaperLight.current
+    MaterialTheme.colorScheme.surface.luminance() >= 0.5f

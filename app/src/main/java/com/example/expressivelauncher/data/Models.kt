@@ -16,6 +16,7 @@ data class AppInfo(
     val isWork: Boolean,
     val installTime: Long,
     val isSystem: Boolean,
+    val category: Int = android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED,
 ) {
     val component: ComponentName get() = ComponentName(packageName, className)
     val sortKey: String = label.lowercase()
@@ -67,8 +68,15 @@ enum class ColorSource { WALLPAPER, CUSTOM }
 enum class DrawerStyle { GRID, LIST }
 enum class DrawerSort { ALPHABETICAL, RECENT }
 enum class SearchPosition { TOP, BOTTOM }
+internal const val LOCK_CLOCK_DEFAULT_MAX_HEIGHT = 3.2f
+internal const val LOCK_CLOCK_GLASS_MAX_HEIGHT = 4.3f
+
 enum class LockClockFace { LIQUID, EXPRESSIVE, SOFT, BOLD, SERIF, MONO, STACKED, OUTLINE }
-enum class LockUnlockStyle { FINGERPRINT, LOCK, PILL, SYSTEM }
+enum class LockUnlockStyle {
+    FINGERPRINT, LOCK, PILL, SWIPE_ONLY, SYSTEM;
+
+    val hasButton: Boolean get() = this == FINGERPRINT || this == LOCK || this == PILL
+}
 enum class LockShortcut { NONE, FLASHLIGHT, CAMERA, CALCULATOR, CLOCK, SETTINGS }
 
 data class LockScreenOptions(
@@ -90,15 +98,38 @@ data class LockScreenOptions(
     val fingerprintOffsetY: Float = 0f,
     val notificationsPosition: Float = 0f,
     val useAccent: Boolean = false,
+    val clockColor: Int = 0, // 0 = automatic, otherwise opaque ARGB
+    val clockOpacity: Float = 0.36f,
+    val clockBlur: Float = 0f,
     val leftShortcut: LockShortcut = LockShortcut.FLASHLIGHT,
     val rightShortcut: LockShortcut = LockShortcut.CAMERA,
 )
 
-enum class GestureAction { NONE, NOTIFICATIONS, DRAWER, LOCK, SETTINGS, SEARCH, RECENTS }
+enum class GestureAction { NONE, NOTIFICATIONS, DRAWER, LOCK, SETTINGS, SEARCH, RECENTS, ASSISTANT }
 enum class ClockStyle { BIG, COMPACT, OFF }
 enum class ClockAlign { START, CENTER, END }
 enum class MotionStyle { EXPRESSIVE, STANDARD }
 enum class PageTransition { DEPTH, SLIDE, CUBE, FADE }
+
+/** Стиль меню долгого нажатия на рабочий стол. */
+enum class HomeMenuStyle { EXPRESSIVE, LAWNCHAIR }
+
+/** Анимация открытия / разблокировки главного экрана. */
+enum class HomeOpenAnim { OFF, PIXEL, WAVE, ZOOM_IN, CASCADE, FADE }
+
+/** Стиль анимации запуска и закрытия приложений. */
+enum class LaunchAnimStyle { EXPRESSIVE, IOS, HYPEROS, ONE_UI }
+
+/** Пресет скругления углов карточки во время анимации запуска приложения. */
+enum class LaunchCornerPreset(val ratio: Float) {
+    DEFAULT(-1f),
+    ROUND(0.46f),
+    OVAL(0.38f),
+    SQUIRCLE(0.28f),
+    MEDIUM(0.18f),
+    SUBTLE(0.10f),
+    SQUARE(0.025f),
+}
 
 /**
  * Тема лаунчера целиком: поверхности, формы, движение и эффекты. Описание каждой — в ui/theme/LauncherThemes.kt.
@@ -107,7 +138,15 @@ enum class PageTransition { DEPTH, SLIDE, CUBE, FADE }
 enum class LauncherStyle { LIQUID_GLASS, EXPRESSIVE, LITE }
 
 /** Язык интерфейса; [tag] == null — как в системе. */
-enum class AppLanguage(val tag: String?) { SYSTEM(null), RUSSIAN("ru"), ENGLISH("en") }
+enum class AppLanguage(val tag: String?) {
+    SYSTEM(null), RUSSIAN("ru"), ENGLISH("en"), GERMAN("de"), SPANISH("es"), FRENCH("fr");
+
+    val nativeName: String?
+        get() = tag?.let { code ->
+            val locale = java.util.Locale.forLanguageTag(code)
+            locale.getDisplayLanguage(locale).replaceFirstChar { it.titlecase(locale) }
+        }
+}
 
 
 /** Шрифты интерфейса. Системные семейства берутся с устройства; [CUSTOM] — файл, выбранный пользователем. */
@@ -129,10 +168,20 @@ enum class IconHighlight { OFF, CORNERS, FULL }
 /** Стиль значков темы Liquid Glass: обычные, прозрачные (цветной логотип на стекле, как Clear в iOS 26), тонированные. */
 enum class GlassIconStyle { NORMAL, CLEAR, TINTED }
 
+/** Палитра персонажа Kumo в раскрытом состоянии. */
+enum class AiCharacterStyle { CLASSIC_BLUE, DYNAMIC }
+
+/** Где показывать кнопку вызова Кумо на рабочем столе. */
+enum class AiButtonPlacement { SEARCH_BAR, FLOATING_CORNER, PAGE_INDICATOR, HIDDEN }
+
+/** Провайдер облачного или собственного API для ИИ-ассистента. */
+enum class AiProvider { CLOUDFLARE_FREE, OPENAI_COMPAT, GEMINI, ANTHROPIC }
+
 @Immutable
 data class Settings(
     // Тема и первоначальная настройка
     val style: LauncherStyle = LauncherStyle.EXPRESSIVE,
+    val glassFluidity: Float = 1.5f,
     val glassOpacity: Float = 0.42f, // тонировка стеклянных панелей в теме Liquid Glass
     val glassIconStyle: GlassIconStyle = GlassIconStyle.NORMAL,
     val glassIconHighlight: IconHighlight = IconHighlight.CORNERS,
@@ -154,10 +203,16 @@ data class Settings(
     val cornerScale: Float = 1f,
     val motion: MotionStyle = MotionStyle.EXPRESSIVE,
     val launchAnimation: Boolean = true,
+    val launchAnimStyle: LaunchAnimStyle = LaunchAnimStyle.IOS,
+    val launchCornerPreset: LaunchCornerPreset = LaunchCornerPreset.DEFAULT,
+    val ignoreSystemAnimSpeed: Boolean = false,
     val animSpeed: Float = 1f, // множитель скорости всех анимаций
     val animBounce: Float = 1f, // 0 — без пружины, 1 — как задумано, больше — сильнее
     val pageTransition: PageTransition = PageTransition.DEPTH,
     val wakeWave: Boolean = true,
+    val homeOpenAnim: HomeOpenAnim = HomeOpenAnim.PIXEL,
+    val homeMenuStyle: HomeMenuStyle = HomeMenuStyle.EXPRESSIVE,
+    val showWorkTabs: Boolean = true,
     val liteOnPowerSave: Boolean = true,
     val blurStrength: Float = 1f,
     val closeAnimScale: Float = 1f, // во сколько раз длиннее обычного значок возвращается на стол
@@ -205,6 +260,7 @@ data class Settings(
     val searchGoogle: Boolean = true, // строка поиска открывает поиск Google, а не поиск по приложениям
     val searchButtons: List<String> = listOf("voice", "lens", "ai_mode"), // кнопки справа в строке поиска
     val lockLayout: Boolean = false,
+    val autoAddNewApps: Boolean = false,
     val wallpaperDim: Float = 0f,
     val showPageIndicator: Boolean = true,
     // Меню приложений
@@ -236,6 +292,20 @@ data class Settings(
     val hapticPages: Boolean = true,
     val hapticDrawer: Boolean = true,
     val searchEngine: Int = 0,
+    // Кумо
+    val aiAssistantEnabled: Boolean = true,
+    val aiCharacterStyle: AiCharacterStyle = AiCharacterStyle.CLASSIC_BLUE,
+    val aiVoiceAutoSpeak: Boolean = true,
+    val aiAutoListenOnOpen: Boolean = true,
+    val aiWakeWordEnabled: Boolean = false,
+    val aiButtonPlacement: AiButtonPlacement = AiButtonPlacement.SEARCH_BAR,
+    val aiVoiceName: String = "",
+    val aiShareAppList: Boolean = true,
+    val aiProvider: AiProvider = AiProvider.CLOUDFLARE_FREE,
+    val aiWorkerUrl: String = "",
+    val aiApiBaseUrl: String = "",
+    val aiApiKey: String = "",
+    val aiApiModel: String = "",
 )
 
 /** Форма значков выбранной темы: у Liquid Glass и Lite она своя, у Expressive — общая [Settings.iconShape]. */

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -73,50 +74,79 @@ object CustomWallpaper {
 
     fun hasFile(context: Context) = file(context).let { it.exists() && it.length() > 0 }
 
-    /** Копирует выбранную картинку к себе. false — открыть не удалось. */
-    suspend fun save(context: Context, uri: Uri): Boolean {
+    private val writes = kotlinx.coroutines.sync.Mutex()
+    private fun history(context: Context) = File(context.noBackupFilesDir, "recent_walls")
+
+    private fun recentFiles(context: Context) = history(context).listFiles()
+        .orEmpty().filter { it.extension == "img" }.sortedByDescending { it.lastModified() }
+
+    suspend fun recent(context: Context): List<File> = withContext(Dispatchers.IO) {
+        writes.withLock { recentFiles(context).take(3) }
+    }
+
+    private fun digest(file: File): String {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val bytes = ByteArray(65536)
+            while (true) {
+                val n = input.read(bytes)
+                if (n < 0) break
+                hash.update(bytes, 0, n)
+            }
+        }
+        return android.util.Base64.encodeToString(hash.digest(), android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
+    }
+
+    // Only committed home images enter the history. Keep originals for reapplying, never gallery URIs.
+    private suspend fun replace(context: Context, write: (File) -> Unit): Boolean {
         val ok = withContext(Dispatchers.IO) {
-            runCatching {
+            writes.withLock {
                 val tmp = File(context.filesDir, "$FILE.tmp")
-                context.contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                // Проверяем, что это картинка, до замены прежних обоев
-                decode(tmp, IntSize(64, 64)) ?: error("not an image")
-                if (!tmp.renameTo(file(context))) { tmp.copyTo(file(context), overwrite = true); tmp.delete() }
-                true
-            }.getOrDefault(false)
+                val active = file(context)
+                try {
+                    write(tmp)
+                    check(tmp.length() > 0)
+                    val archive = history(context).apply { mkdirs() }
+                    val incoming = File(archive, digest(tmp) + ".img")
+                    val previous = if (active.isFile) File(archive, digest(active) + ".img") else null
+                    // App storage can reject hard links. Stage a copy, then publish it only on success.
+                    val staged = File(archive, "previous.tmp")
+                    val copied = previous != null && previous != incoming &&
+                        runCatching { active.copyTo(staged, overwrite = true) }.isSuccess
+                    try {
+                        check(tmp.renameTo(active))
+                        if (copied && previous != null) staged.renameTo(previous)
+                    } finally {
+                        staged.delete()
+                    }
+                    incoming.delete()
+                    recentFiles(context).drop(3).forEach { it.delete() }
+                    true
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    tmp.delete()
+                }
+            }
         }
         if (ok) changed()
         return ok
     }
 
-    /** Сохраняет сгенерированный Bitmap (например, встроенные обои) как свои обои рабочего стола. */
-    suspend fun saveBitmap(context: Context, bitmap: Bitmap): Boolean {
-        val ok = withContext(Dispatchers.IO) {
-            runCatching {
-                val tmp = File(context.filesDir, "$FILE.tmp")
-                tmp.outputStream().use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
-                if (!tmp.renameTo(file(context))) { tmp.copyTo(file(context), overwrite = true); tmp.delete() }
-                true
-            }.getOrDefault(false)
+    suspend fun save(context: Context, uri: Uri) = replace(context) { tmp ->
+        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+            tmp.outputStream().use { input.copyTo(it) }
         }
-        if (ok) changed()
-        return ok
+        requireNotNull(decodeRaw(tmp, IntSize(64, 64)))
     }
 
-    /** Копирует локальный файл (например, сохранённое фото коллекции) в активные обои экрана блокировки. */
-    suspend fun saveFile(context: Context, src: File): Boolean {
-        val ok = withContext(Dispatchers.IO) {
-            runCatching {
-                if (!src.exists() || src.length() <= 0L) return@runCatching false
-                val tmp = File(context.filesDir, "$FILE.tmp")
-                src.copyTo(tmp, overwrite = true)
-                CustomWallpaper.decode(tmp, IntSize(64, 64)) ?: error("not an image")
-                if (!tmp.renameTo(file(context))) { tmp.copyTo(file(context), overwrite = true); tmp.delete() }
-                true
-            }.getOrDefault(false)
-        }
-        if (ok) changed()
-        return ok
+    suspend fun saveBitmap(context: Context, bitmap: Bitmap) = replace(context) { tmp ->
+        tmp.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    }
+
+    suspend fun saveFile(context: Context, src: File) = replace(context) { tmp ->
+        src.copyTo(tmp, overwrite = true)
+        requireNotNull(decodeRaw(tmp, IntSize(64, 64)))
     }
 
     /**
@@ -139,11 +169,16 @@ object CustomWallpaper {
 
     suspend fun load(context: Context, screen: IntSize) {
         if (screen.width < 2 || screen.height < 2) return
-        val key = "$version|${screen.width}x${screen.height}"
+        val requestedVersion = version
+        val key = "$requestedVersion|${screen.width}x${screen.height}"
         if (key == loadedKey && image != null) return
         val decoded = withContext(Dispatchers.IO) { decode(file(context), screen) } ?: return
-        light = withContext(Dispatchers.Default) { luminance(decoded) > 0.50f }
-        image = (decoded.copy(Bitmap.Config.HARDWARE, false) ?: decoded).asImageBitmap()
+        val (isLight, ready) = withContext(Dispatchers.Default) {
+            (luminance(decoded) > 0.50f) to (decoded.copy(Bitmap.Config.HARDWARE, false) ?: decoded).asImageBitmap()
+        }
+        if (requestedVersion != version) return
+        light = isLight
+        image = ready
         loadedKey = key
     }
 
@@ -159,31 +194,8 @@ object CustomWallpaper {
         if (k <= 0.01f || b.width < 8 || b.height < 8) return b
         val small = Bitmap.createScaledBitmap(b, max(4, b.width / 4), max(4, b.height / 4), true)
             .let { if (it.isMutable) it else it.copy(Bitmap.Config.ARGB_8888, true) }
-        val px = IntArray(small.width * small.height)
-        small.getPixels(px, 0, small.width, 0, 0, small.width, small.height)
-        val r = (k * 14f).roundToInt().coerceAtLeast(1)
-        repeat(3) { boxPass(px, small.width, small.height, r, true); boxPass(px, small.width, small.height, r, false) }
-        small.setPixels(px, 0, small.width, 0, 0, small.width, small.height)
+        BoxBlur.blur(small, (k * 14f).roundToInt().coerceAtLeast(1))
         return Bitmap.createScaledBitmap(small, b.width, b.height, true)
-    }
-
-    private fun boxPass(px: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean) {
-        val lines = if (horizontal) h else w
-        val len = if (horizontal) w else h
-        val out = IntArray(len)
-        val div = 2 * r + 1
-        for (line in 0 until lines) {
-            fun idx(i: Int): Int { val k = i.coerceIn(0, len - 1); return if (horizontal) line * w + k else k * w + line }
-            var sa = 0; var sr = 0; var sg = 0; var sb = 0
-            for (i in -r..r) { val c = px[idx(i)]; sa += c ushr 24; sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF }
-            for (i in 0 until len) {
-                out[i] = ((sa / div) shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val a = px[idx(i + r + 1)]; val s = px[idx(i - r)]
-                sa += (a ushr 24) - (s ushr 24); sr += ((a shr 16) and 0xFF) - ((s shr 16) and 0xFF)
-                sg += ((a shr 8) and 0xFF) - ((s shr 8) and 0xFF); sb += (a and 0xFF) - (s and 0xFF)
-            }
-            for (i in 0 until len) px[idx(i)] = out[i]
-        }
     }
 
     private fun decodeRaw(file: File, screen: IntSize): Bitmap? = runCatching {
@@ -316,19 +328,22 @@ object LockWallpaper {
 
     suspend fun load(context: Context, screen: IntSize) {
         if (screen.width < 2 || screen.height < 2 || !hasFile(context)) return
-        val key = "$version|${screen.width}x${screen.height}"
+        val requestedVersion = version
+        val key = "$requestedVersion|${screen.width}x${screen.height}"
         if (key == loadedKey && image != null) return
         val decoded = withContext(Dispatchers.IO) { CustomWallpaper.decode(file(context), screen) } ?: return
-        light = withContext(Dispatchers.Default) {
+        val (isLight, ready) = withContext(Dispatchers.Default) {
             val small = Bitmap.createScaledBitmap(decoded, 16, 16, true)
             var sum = 0f
             for (y in 0 until 16) for (x in 0 until 16) {
                 val c = small.getPixel(x, y)
                 sum += (0.2126f * ((c shr 16) and 0xFF) + 0.7152f * ((c shr 8) and 0xFF) + 0.0722f * (c and 0xFF)) / 255f
             }
-            sum / 256f > 0.62f
+            (sum / 256f > 0.62f) to (decoded.copy(Bitmap.Config.HARDWARE, false) ?: decoded).asImageBitmap()
         }
-        image = (decoded.copy(Bitmap.Config.HARDWARE, false) ?: decoded).asImageBitmap()
+        if (requestedVersion != version) return
+        light = isLight
+        image = ready
         loadedKey = key
     }
 }
@@ -353,8 +368,10 @@ fun LauncherWallpaper(blurred: Boolean, modifier: Modifier = Modifier) {
         val x = -WallpaperBlur.parallax * (dw - size.width).coerceAtLeast(0f)
         val offset = IntOffset(x.roundToInt(), 0)
         val dst = IntSize(dw.roundToInt(), dh.roundToInt())
-        drawImage(image, dstOffset = offset, dstSize = dst, filterQuality = FilterQuality.Low)
         val frame = WallpaperBlur.frame
+        if (blurAmount < 1f || frame == null || frame.image.hasAlpha) {
+            drawImage(image, dstOffset = offset, dstSize = dst, filterQuality = FilterQuality.Low)
+        }
         if (blurAmount > 0.01f && frame != null) {
             drawImage(
                 frame.image,
@@ -371,7 +388,7 @@ fun LauncherWallpaper(blurred: Boolean, modifier: Modifier = Modifier) {
  * Непрозрачный фон экрана поверх стола (выбор виджетов): размытые обои из кэша стекла и затемнение.
  * Стол под таким экраном не просвечивает. Без картинки обоев — сплошной цвет [fallback].
  */
-fun Modifier.blurredWallpaperBackground(fallback: androidx.compose.ui.graphics.Color, scrim: Float = 0.35f, sharp: Boolean = false): Modifier =
+fun Modifier.blurredWallpaperBackground(fallback: androidx.compose.ui.graphics.Color, scrim: Float = 0.35f, sharp: Boolean = false, scrimColor: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.Black): Modifier =
     this.drawBehind {
         val frame = WallpaperBlur.frame
         val image = if (CustomWallpaper.active) CustomWallpaper.image else null
@@ -380,7 +397,7 @@ fun Modifier.blurredWallpaperBackground(fallback: androidx.compose.ui.graphics.C
             val (dw, dh) = CustomWallpaper.fit(image.width.toFloat(), image.height.toFloat(), size.width, size.height)
             val x = -WallpaperBlur.parallax * (dw - size.width).coerceAtLeast(0f)
             drawImage(image, dstOffset = IntOffset(x.roundToInt(), 0), dstSize = IntSize(dw.roundToInt(), dh.roundToInt()), filterQuality = FilterQuality.Low)
-            drawRect(androidx.compose.ui.graphics.Color.Black.copy(alpha = scrim))
+            drawRect(scrimColor.copy(alpha = scrim))
         } else if (frame != null) {
             val w = frame.wallWidth
             val h = frame.image.height / frame.scale
@@ -393,7 +410,7 @@ fun Modifier.blurredWallpaperBackground(fallback: androidx.compose.ui.graphics.C
                 dstSize = IntSize((w * k).roundToInt(), (h * k).roundToInt()),
                 filterQuality = FilterQuality.Low,
             )
-            drawRect(androidx.compose.ui.graphics.Color.Black.copy(alpha = scrim))
+            drawRect(scrimColor.copy(alpha = scrim))
         } else {
             drawRect(fallback)
         }

@@ -6,6 +6,7 @@ import android.app.WallpaperManager
 import android.app.role.RoleManager
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
+import android.content.pm.LauncherApps
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -85,8 +86,10 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity(), HomeActions {
     private val vm: LauncherViewModel by viewModels()
+    private var pinWidget by mutableStateOf<Pair<LauncherApps.PinItemRequest, AppWidgetProviderInfo>?>(null)
 
     override var homePressSignal: Int by mutableIntStateOf(0)
+    override var assistSignal: Int by mutableIntStateOf(0)
     override var homeFromForeground: Boolean = false
     private val haptics by lazy { com.example.expressivelauncher.ui.components.Haptics(this) { vm.settings.value } }
     override var wakeSignal: Int by mutableIntStateOf(0)
@@ -99,26 +102,42 @@ class MainActivity : ComponentActivity(), HomeActions {
     override var hiddenSignal: Int by mutableIntStateOf(0)
     private var wallpaperLight by mutableStateOf(false)
     private var darkTheme = false
-    private var accentSheet = false
     private var overSurface = false
-    private var surfaceForcesLightIcons = false
     private var pendingIconApp: AppInfo? = null
     private var colorsListener: WallpaperManager.OnColorsChangedListener? = null
     private var showSettings by mutableStateOf(false)
     private var showLockScreen by mutableStateOf(false)
+    private var systemColorsTick by mutableIntStateOf(0)
+    private var pendingUnlockAnim = false
+    private var firstStart = true
     private var homeWasVisible = false
     private val keyguard by lazy { getSystemService(android.app.KeyguardManager::class.java) }
     private val displayPower by lazy { getSystemService(PowerManager::class.java) }
+    private val sleepingLock = LockDisplayPreparation(this) {
+        if (keyguard.isKeyguardLocked) prepareLockScreen()
+    }
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            sleepingLock.cancel()
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     keyguardFallback = false
                     unlockingKeyguard = false
+                    pendingUnlockAnim = true
+                    if (homeWasVisible && usesLauncherLockScreen()) sleepingLock.schedule()
+                }
+                Intent.ACTION_SCREEN_ON -> if (keyguard.isKeyguardLocked) {
+                    pendingUnlockAnim = true
                     prepareLockScreen()
                 }
-                Intent.ACTION_SCREEN_ON -> if (keyguard.isKeyguardLocked) prepareLockScreen()
-                Intent.ACTION_USER_PRESENT -> closeLockScreen()
+                Intent.ACTION_USER_PRESENT -> {
+                    val wasLock = showLockScreen
+                    closeLockScreen()
+                    if (!wasLock || pendingUnlockAnim) {
+                        pendingUnlockAnim = false
+                        wakeSignal++
+                    }
+                }
             }
         }
     }
@@ -133,7 +152,6 @@ class MainActivity : ComponentActivity(), HomeActions {
     private var drawerBlurred by mutableStateOf(false)
     /** Яркость своих обоев лаунчера, если они включены и загружены; null — решают системные обои. */
     private var customWallpaperLight: Boolean? = null
-    private var pendingWidget: PendingWidget? = null
     private var powerSave by mutableStateOf(false)
     override var crossWindowBlur: Boolean by mutableStateOf(false)
     private val blurListener = java.util.function.Consumer<Boolean> { crossWindowBlur = it }
@@ -143,6 +161,7 @@ class MainActivity : ComponentActivity(), HomeActions {
 
     private companion object {
         const val REQ_CONFIGURE = 4711
+        const val REQ_RECONFIGURE = 4712
         /** Смена языка пересоздаёт окно; пользователь должен остаться в настройках. */
         var reopenSettings = false
     }
@@ -169,7 +188,16 @@ class MainActivity : ComponentActivity(), HomeActions {
         powerSave = getSystemService(PowerManager::class.java).isPowerSaveMode
     }
 
-    private class PendingWidget(val id: Int, val info: AppWidgetProviderInfo, val spanX: Int, val spanY: Int, val page: Int)
+    private fun syncSystemColors(forceThemeTick: Boolean = false) {
+        val iconsChanged = vm.repo.checkSystemColorsChanged()
+        if (iconsChanged || forceThemeTick) systemColorsTick++
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncSystemColors(forceThemeTick = true)
+        applySystemBars()
+    }
 
     private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) lifecycleScope.launch(Dispatchers.IO) {
@@ -234,13 +262,20 @@ class MainActivity : ComponentActivity(), HomeActions {
         val app = pendingIconApp
         pendingIconApp = null
         if (uri != null && app != null) lifecycleScope.launch {
-            if (!vm.repo.setOverride(app, uri)) toast(R.string.icon_failed)
+            if (vm.repo.setOverride(app, uri)) {
+                val cur = com.example.expressivelauncher.data.AppStyles.of(app.key)
+                if (cur?.iconPackId != null || cur?.iconDrawable != null) {
+                    com.example.expressivelauncher.data.AppStyles.set(this@MainActivity, app.key, cur.copy(iconPackId = null, iconDrawable = null))
+                }
+            } else {
+                toast(R.string.icon_failed)
+            }
         }
     }
 
     private val bindLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val p = pendingWidget ?: return@registerForActivityResult
-        if (result.resultCode == Activity.RESULT_OK) configureOrFinish(p) else cancelWidget(p)
+        val p = vm.pendingWidget ?: return@registerForActivityResult
+        if (result.resultCode == Activity.RESULT_OK) finishBinding(p) else cancelWidget(p)
     }
 
     /**
@@ -261,7 +296,7 @@ class MainActivity : ComponentActivity(), HomeActions {
         super.onCreate(savedInstanceState)
         val initialLockOn = usesLauncherLockScreen()
         setShowWhenLocked(initialLockOn)
-        if (initialLockOn && keyguard.isKeyguardLocked) {
+        if (initialLockOn && displayPower.isInteractive && keyguard.isKeyguardLocked) {
             showLockScreen = true
         }
         ContextCompat.registerReceiver(this, lockReceiver, IntentFilter().apply {
@@ -272,28 +307,31 @@ class MainActivity : ComponentActivity(), HomeActions {
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         // Возврат на стол: окно приложения растворяется, а не уезжает системной анимацией в сторону —
         // сворачивание в значок рисует сам лаунчер (LaunchPortal), и две анимации не спорят друг с другом
-        if (Build.VERSION.SDK_INT >= 34) {
-            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, android.R.anim.fade_in, android.R.anim.fade_out)
-            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, android.R.anim.fade_in, android.R.anim.fade_out)
-        }
+        applyActivityTransitions(vm.settings.value.ignoreSystemAnimSpeed)
+        requestMaxRefreshRate()
         watchWallpaperColors()
         if (reopenSettings) { reopenSettings = false; showSettings = true }
+        if (intent?.action == Intent.ACTION_ASSIST) {
+            closeSettings()
+            assistSignal++
+        }
         if (com.example.expressivelauncher.data.CrashLog.takeUnseen(this)) {
             com.example.expressivelauncher.ui.components.LauncherToast.show(getString(R.string.crash_restarted))
         }
+        receivePinnedWidget(intent)
         setContent {
             val raw by vm.settings.collectAsState()
+            val effectiveAnimatorsOn = animatorsOn || raw.ignoreSystemAnimSpeed
             // Тема перекрывает то, что противоречит её характеру; весь интерфейс читает уже итоговые настройки
             val spec = com.example.expressivelauncher.ui.theme.LauncherThemes.of(raw.style)
-            val settings = remember(raw, spec, animatorsOn) { spec.effective(raw, animatorsOn) }
+            val settings = remember(raw, spec, effectiveAnimatorsOn) { spec.effective(raw, effectiveAnimatorsOn) }
             val lite = spec.lite || (powerSave && raw.liteOnPowerSave)
-            val glassMotion = spec.glass && !lite
-            val fx = remember(lite, glassMotion, settings.animSpeed, settings.animBounce, settings.blurBackground, animatorsOn) {
+            val fx = remember(lite, settings.animSpeed, settings.animBounce, settings.blurBackground, effectiveAnimatorsOn) {
                 Fx(
                     lite = lite,
                     blur = settings.blurBackground && !lite,
-                    // «Убрать анимации»: пружины становятся почти мгновенными
-                    speed = settings.animSpeed * (if (lite || glassMotion) 1.35f else 1f) * (if (animatorsOn) 1f else 4f),
+                    // «Убрать анимации»: пружины становятся почти мгновенными (если не включён обход системной скорости)
+                    speed = settings.animSpeed * (if (lite) 1.35f else 1f) * (if (effectiveAnimatorsOn) 1f else 4f),
                     bounce = if (lite) 0f else settings.animBounce,
                 )
             }
@@ -304,9 +342,9 @@ class MainActivity : ComponentActivity(), HomeActions {
             val dark = isDarkFor(settings)
             SideEffect {
                 darkTheme = dark
-                accentSheet = spec.accentChrome
                 applySystemBars()
                 setShowWhenLocked(usesLauncherLockScreen(settings.lockScreen))
+                applyActivityTransitions(raw.ignoreSystemAnimSpeed)
             }
             // Настройки и онбординг показывают обои без значков рабочего стола
             val overGlass = spec.glass && (showSettings || onboarding)
@@ -350,7 +388,7 @@ class MainActivity : ComponentActivity(), HomeActions {
             val glassLib = spec.glass && customReady && Build.VERSION.SDK_INT >= 33
             val wallLiquid = io.github.fletchmckee.liquid.rememberLiquidState()
             val homeLiquid = io.github.fletchmckee.liquid.rememberLiquidState()
-            LauncherTheme(settings, fx, spec) {
+            LauncherTheme(settings, fx, spec, systemColorsKey = systemColorsTick) {
                 CompositionLocalProvider(
                     com.example.expressivelauncher.ui.components.LocalWallLiquid provides (if (glassLib) wallLiquid else null),
                     com.example.expressivelauncher.ui.components.LocalHomeLiquid provides (if (glassLib) homeLiquid else null),
@@ -415,6 +453,30 @@ class MainActivity : ComponentActivity(), HomeActions {
                             onFinished = { wakeSignal++ },
                         )
                         com.example.expressivelauncher.ui.components.LauncherToastHost()
+                        pinWidget?.let { (request, info) ->
+                            androidx.compose.material3.AlertDialog(
+                                onDismissRequest = { pinWidget = null },
+                                title = { androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.widget_add_button)) },
+                                text = {
+                                    androidx.compose.material3.Text(runCatching {
+                                        info.loadLabel(packageManager)
+                                    }.getOrNull().orEmpty().ifBlank { info.provider.packageName })
+                                },
+                                confirmButton = {
+                                    androidx.compose.material3.TextButton(onClick = {
+                                        pinWidget = null
+                                        acceptPinnedWidget(request, info)
+                                    }) {
+                                        androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.widget_add_button))
+                                    }
+                                },
+                                dismissButton = {
+                                    androidx.compose.material3.TextButton(onClick = { pinWidget = null }) {
+                                        androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.cancel))
+                                    }
+                                },
+                            )
+                        }
                         com.example.expressivelauncher.ui.theme.ThemeFadeOverlay(fade)
                         }
                     }
@@ -428,7 +490,7 @@ class MainActivity : ComponentActivity(), HomeActions {
         val lockEnabled = usesLauncherLockScreen()
         setShowWhenLocked(lockEnabled)
         // Если экран проснулся заблокированным — всегда показываем наш экран блокировки
-        if (lockEnabled && keyguard.isKeyguardLocked) {
+        if (lockEnabled && displayPower.isInteractive && keyguard.isKeyguardLocked) {
             previewLock = false
             showLockScreen = true
         }
@@ -439,7 +501,12 @@ class MainActivity : ComponentActivity(), HomeActions {
             crossWindowBlur = windowManager.isCrossWindowBlurEnabled
             windowManager.addCrossWindowBlurEnabledListener(blurListener)
         }
-        wakeSignal++
+        if (keyguard.isKeyguardLocked) {
+            pendingUnlockAnim = true
+        } else if (firstStart) {
+            firstStart = false
+            if (!pendingUnlockAnim) wakeSignal++
+        }
     }
 
     override fun onResume() {
@@ -447,16 +514,24 @@ class MainActivity : ComponentActivity(), HomeActions {
         homeWasVisible = true
         val lockEnabled = usesLauncherLockScreen()
         setShowWhenLocked(lockEnabled)
-        if (lockEnabled && keyguard.isKeyguardLocked) {
+        if (lockEnabled && displayPower.isInteractive && keyguard.isKeyguardLocked) {
             previewLock = false
+            pendingUnlockAnim = true
             showLockScreen = true
         } else if (displayPower.isInteractive && !keyguard.isKeyguardLocked && !previewLock) {
             closeLockScreen()
+            if (pendingUnlockAnim) {
+                pendingUnlockAnim = false
+                wakeSignal++
+            }
         }
+        syncSystemColors()
         // Доступ к обоям и слушателю уведомлений мог обновиться или отвязаться после переустановки
         WallpaperGlass.refreshAccess()
         com.example.expressivelauncher.data.BadgeListenerService.ensureBound(this)
         animatorsOn = android.animation.ValueAnimator.areAnimatorsEnabled()
+        requestMaxRefreshRate()
+        applyActivityTransitions(vm.settings.value.ignoreSystemAnimSpeed)
         if (isPaused) {
             isPaused = false
             // До первого кадра стол уже сворачивает окно: пропущенного кадра с «уехавшим» столом нет
@@ -470,6 +545,47 @@ class MainActivity : ComponentActivity(), HomeActions {
         if (hasFocus) {
             if (displayPower.isInteractive && !keyguard.isKeyguardLocked && !previewLock) closeLockScreen()
             applySystemBars()
+        }
+    }
+
+    private var lastDisplayModeId = 0
+    private var lastIgnoreSysAnim: Boolean? = null
+
+    /** Запрашивает режим дисплея с тем же разрешением и максимальной частотой обновления (например, 120 Гц). */
+    private fun requestMaxRefreshRate() {
+        runCatching {
+            val lp = window.attributes ?: return
+            if (lastDisplayModeId != 0 && lp.preferredDisplayModeId == lastDisplayModeId) return
+            val disp = if (Build.VERSION.SDK_INT >= 30) display else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val cur = disp.mode ?: return
+            var best = cur
+            for (m in disp.supportedModes) {
+                if (m.physicalWidth == cur.physicalWidth && m.physicalHeight == cur.physicalHeight && m.refreshRate > best.refreshRate) {
+                    best = m
+                }
+            }
+            lastDisplayModeId = best.modeId
+            if (lp.preferredDisplayModeId != best.modeId) {
+                lp.preferredDisplayModeId = best.modeId
+                window.attributes = lp
+            }
+        }
+    }
+
+    private fun applyActivityTransitions(ignoreSystemSpeed: Boolean) {
+        if (Build.VERSION.SDK_INT < 34 || lastIgnoreSysAnim == ignoreSystemSpeed) return
+        lastIgnoreSysAnim = ignoreSystemSpeed
+        runCatching {
+            if (ignoreSystemSpeed) {
+                overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+                overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+            } else {
+                overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, android.R.anim.fade_in, android.R.anim.fade_out)
+                overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, android.R.anim.fade_in, android.R.anim.fade_out)
+            }
         }
     }
 
@@ -500,6 +616,8 @@ class MainActivity : ComponentActivity(), HomeActions {
         setShowWhenLocked(usesLauncherLockScreen())
         previewLock = false
         showLockScreen = false
+        pendingUnlockAnim = false
+        wakeSignal++
     }
 
     private fun unlockFromLauncher() {
@@ -531,7 +649,6 @@ class MainActivity : ComponentActivity(), HomeActions {
     }
 
     override fun onPause() {
-        if (!displayPower.isInteractive) prepareLockScreen()
         isPaused = true
         pauseCount++
         super.onPause()
@@ -550,6 +667,7 @@ class MainActivity : ComponentActivity(), HomeActions {
     }
 
     override fun onDestroy() {
+        sleepingLock.cancel()
         unregisterReceiver(lockReceiver)
         // Кэшированные view виджетов держат контекст этой активности
         vm.widgets.releaseViews(this)
@@ -574,7 +692,10 @@ class MainActivity : ComponentActivity(), HomeActions {
             read(colors)
         }
         val listener = WallpaperManager.OnColorsChangedListener { colors, which ->
-            if (which and WallpaperManager.FLAG_SYSTEM != 0) runOnUiThread { read(colors) }
+            if (which and WallpaperManager.FLAG_SYSTEM != 0) runOnUiThread {
+                read(colors)
+                syncSystemColors(forceThemeTick = true)
+            }
         }
         colorsListener = listener
         runCatching { wm.addOnColorsChangedListener(listener, Handler(Looper.getMainLooper())) }
@@ -582,10 +703,10 @@ class MainActivity : ComponentActivity(), HomeActions {
 
     /** На поверхности приложения цвет значков следует теме, на обоях — яркости самих обоев. */
     private fun applySystemBars() {
-        // Меню приложений Expressive — насыщенный тёмный тон акцента в обеих темах: значки строки состояния светлые
+        if (showLockScreen) return // Экран блокировки сам учитывает свои обои и открытый редактор.
         val lightBars = when {
             showSettings -> !darkTheme
-            overSurface -> !darkTheme && !accentSheet && !surfaceForcesLightIcons
+            overSurface -> !darkTheme
             else -> customWallpaperLight ?: wallpaperLight
         }
         val decor = window.decorView
@@ -600,9 +721,8 @@ class MainActivity : ComponentActivity(), HomeActions {
         applySystemBars()
     }
 
-    override fun setOverSurface(over: Boolean, forceLightIcons: Boolean) {
+    override fun setOverSurface(over: Boolean) {
         overSurface = over
-        surfaceForcesLightIcons = forceLightIcons
         applySystemBars()
     }
 
@@ -632,6 +752,16 @@ class MainActivity : ComponentActivity(), HomeActions {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == LauncherApps.ACTION_CONFIRM_PIN_APPWIDGET) {
+            setIntent(intent)
+            receivePinnedWidget(intent)
+            return
+        }
+        if (intent.action == Intent.ACTION_ASSIST) {
+            closeSettings()
+            assistSignal++
+            return
+        }
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
             closeSettings()
             // Вернулись из приложения: стол остаётся на той странице, где значок, иначе анимация закрытия улетит мимо
@@ -642,27 +772,110 @@ class MainActivity : ComponentActivity(), HomeActions {
 
     // ---------- Виджеты ----------
 
-    override fun addWidget(info: AppWidgetProviderInfo, spanX: Int, spanY: Int, page: Int) {
-        val id = vm.widgets.allocateId()
-        val p = PendingWidget(id, info, spanX, spanY, page)
-        pendingWidget = p
-        if (vm.widgets.manager.bindAppWidgetIdIfAllowed(id, info.provider)) {
+    private fun receivePinnedWidget(intent: Intent) {
+        if (intent.action != LauncherApps.ACTION_CONFIRM_PIN_APPWIDGET) return
+        pinWidget = runCatching {
+            val request = getSystemService(LauncherApps::class.java).getPinItemRequest(intent)
+                ?: return@runCatching null
+            if (request.requestType != LauncherApps.PinItemRequest.REQUEST_TYPE_APPWIDGET || !request.isValid)
+                return@runCatching null
+            request.getAppWidgetProviderInfo(this)?.let { request to it }
+        }.getOrNull()
+    }
+
+    private fun acceptPinnedWidget(request: LauncherApps.PinItemRequest, info: AppWidgetProviderInfo) {
+        if (!runCatching { request.isValid }.getOrDefault(false)) {
+            com.example.expressivelauncher.ui.components.LauncherToast.show(getString(R.string.backup_failed))
+            return
+        }
+        val (width, height) = com.example.expressivelauncher.ui.home.widgetDefaultSpan(info, resources.displayMetrics.density)
+        bindWidget(info, width, height, page = 0, pinRequest = request)
+    }
+
+    private fun finishBinding(p: LauncherViewModel.PendingWidgetState) {
+        val request = p.pinRequest
+        if (request == null) {
             configureOrFinish(p)
+            return
+        }
+        val accepted = runCatching {
+            vm.widgets.info(p.id) != null && request.isValid && request.accept(Bundle().apply {
+                putInt(AppWidgetManager.EXTRA_APPWIDGET_ID, p.id)
+            })
+        }.getOrDefault(false)
+        if (!accepted) {
+            cancelWidget(p)
+            com.example.expressivelauncher.ui.components.LauncherToast.show(getString(R.string.backup_failed))
+            return
+        }
+        vm.pendingWidget = null
+        vm.addPinnedWidget(p.id, p.info, p.spanX, p.spanY)
+        vm.flushLayout()
+        closeSettings()
+        homeFromForeground = false
+        homePressSignal++
+    }
+
+    private fun widgetConfigureOptions(): Bundle? = if (Build.VERSION.SDK_INT >= 34) {
+        android.app.ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            .toBundle()
+    } else null
+
+    override fun addWidget(info: AppWidgetProviderInfo, spanX: Int, spanY: Int, page: Int) {
+        bindWidget(info, spanX, spanY, page)
+    }
+
+    private fun bindWidget(
+        info: AppWidgetProviderInfo,
+        spanX: Int,
+        spanY: Int,
+        page: Int,
+        pinRequest: LauncherApps.PinItemRequest? = null,
+    ) {
+        if (vm.pendingWidget != null) return
+        val id = runCatching { vm.widgets.allocateId() }.getOrElse {
+            com.example.expressivelauncher.ui.components.LauncherToast.show(getString(R.string.backup_failed))
+            return
+        }
+        val p = LauncherViewModel.PendingWidgetState(id, info, spanX, spanY, page, pinRequest)
+        vm.pendingWidget = p
+        val approxW = (spanX * 72).coerceAtLeast(72)
+        val approxH = (spanY * 72).coerceAtLeast(72)
+        val opts = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, approxW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, approxW)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, approxH)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, approxH)
+        }
+        val bound = runCatching {
+            vm.widgets.manager.bindAppWidgetIdIfAllowed(id, info.profile, info.provider, opts)
+        }.getOrDefault(false)
+        if (bound) {
+            finishBinding(p)
         } else {
             val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, info.profile)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_OPTIONS, opts)
             runCatching { bindLauncher.launch(intent) }.onFailure { cancelWidget(p) }
         }
     }
 
-    private fun configureOrFinish(p: PendingWidget) {
+    override fun reconfigureWidget(widgetId: Int) {
+        runCatching {
+            vm.widgets.host.startAppWidgetConfigureActivityForResult(this, widgetId, 0, REQ_RECONFIGURE, widgetConfigureOptions())
+        }
+    }
+
+    private fun configureOrFinish(p: LauncherViewModel.PendingWidgetState) {
         if (p.info.configure == null) {
             finishWidget(p)
             return
         }
         runCatching {
-            vm.widgets.host.startAppWidgetConfigureActivityForResult(this, p.id, 0, REQ_CONFIGURE, null)
+            vm.widgets.host.startAppWidgetConfigureActivityForResult(this, p.id, 0, REQ_CONFIGURE, widgetConfigureOptions())
         }.onFailure { finishWidget(p) }
     }
 
@@ -670,19 +883,26 @@ class MainActivity : ComponentActivity(), HomeActions {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_RECONFIGURE) return
         if (requestCode != REQ_CONFIGURE) return
-        val p = pendingWidget ?: return
-        if (resultCode == Activity.RESULT_OK) finishWidget(p) else cancelWidget(p)
+        val p = vm.pendingWidget ?: return
+        val optional = Build.VERSION.SDK_INT >= 31 &&
+            (p.info.widgetFeatures and AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) != 0
+        if (resultCode == Activity.RESULT_OK || (resultCode == Activity.RESULT_CANCELED && optional && data != null)) {
+            finishWidget(p)
+        } else {
+            cancelWidget(p)
+        }
     }
 
-    private fun finishWidget(p: PendingWidget) {
+    private fun finishWidget(p: LauncherViewModel.PendingWidgetState) {
         vm.addWidget(p.id, p.info, p.spanX, p.spanY, p.page)
-        pendingWidget = null
+        vm.pendingWidget = null
     }
 
-    private fun cancelWidget(p: PendingWidget) {
+    private fun cancelWidget(p: LauncherViewModel.PendingWidgetState) {
         vm.widgets.delete(p.id)
-        pendingWidget = null
+        vm.pendingWidget = null
     }
 
     // ---------- HomeActions ----------

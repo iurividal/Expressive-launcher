@@ -5,8 +5,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.hardware.display.DisplayManager
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -40,16 +45,9 @@ internal class LockScreenActivity : ComponentActivity() {
     private val store get() = (application as LauncherApp).settings
     private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
     private val haptics by lazy { Haptics(this) { store.state.value } }
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var authenticating by mutableStateOf(false)
     private var editingMode by mutableStateOf(false)
-    private var preArmed = false
     private var observingUnlock = false
-    private val checkUnlockedAfterWake = Runnable {
-        if (!editingMode && getSystemService(PowerManager::class.java).isInteractive && !keyguard.isKeyguardLocked) {
-            finishAndRemoveTask()
-        }
-    }
     private val unlocked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             // Если пользователь в редакторе экрана блокировки открыл галерею (и ради неё разблокировал телефон),
@@ -67,9 +65,11 @@ internal class LockScreenActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
         }
-        preArmed = intent?.getBooleanExtra(EXTRA_PREARM, false) == true
-        val screenOff = !getSystemService(PowerManager::class.java).isInteractive
-        if (!canShow(this, store.state.value.lockScreen) || (!keyguard.isKeyguardLocked && !(preArmed && screenOff))) {
+        val preparing = intent.getBooleanExtra(EXTRA_PREPARE, false)
+        val interactive = getSystemService(PowerManager::class.java).isInteractive
+        if (!canShow(this, store.state.value.lockScreen) || !keyguard.isKeyguardLocked ||
+            (!interactive && !(preparing && displayHasSettled(this)))
+        ) {
             finishAndRemoveTask()
             return
         }
@@ -118,7 +118,6 @@ internal class LockScreenActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        preArmed = intent.getBooleanExtra(EXTRA_PREARM, false)
         setShowWhenLocked(true)
         com.example.expressivelauncher.data.BadgeListenerService.ensureBound(this)
     }
@@ -126,29 +125,18 @@ internal class LockScreenActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isVisible = true
-        mainHandler.removeCallbacks(checkUnlockedAfterWake)
         com.example.expressivelauncher.data.BadgeListenerService.ensureBound(this)
         val interactive = getSystemService(PowerManager::class.java).isInteractive
-        if (!editingMode && interactive && !keyguard.isKeyguardLocked) {
-            if (preArmed) {
-                // Короткая пауза на случай, если Keyguard ещё фиксирует блокировку в первые миллисекунды пробуждения
-                preArmed = false
-                mainHandler.postDelayed(checkUnlockedAfterWake, 220L)
-            } else {
-                finishAndRemoveTask()
-            }
-        }
+        if (!editingMode && interactive && !keyguard.isKeyguardLocked) finishAndRemoveTask()
     }
 
     override fun onPause() {
         isVisible = false
-        mainHandler.removeCallbacks(checkUnlockedAfterWake)
         super.onPause()
     }
 
     override fun onDestroy() {
         isVisible = false
-        mainHandler.removeCallbacks(checkUnlockedAfterWake)
         if (observingUnlock) unregisterReceiver(unlocked)
         super.onDestroy()
     }
@@ -171,11 +159,68 @@ internal class LockScreenActivity : ComponentActivity() {
     }
 
     companion object {
-        const val EXTRA_PREARM = "prearm"
+        const val EXTRA_PREPARE = "prepare_after_sleep"
+
+        fun displayHasSettled(context: Context): Boolean {
+            if (context.getSystemService(PowerManager::class.java).isInteractive) return false
+            val state = context.getSystemService(DisplayManager::class.java)
+                .getDisplay(Display.DEFAULT_DISPLAY)?.state
+            return state == Display.STATE_OFF || state == Display.STATE_DOZE_SUSPEND
+        }
+
         @Volatile
         var isVisible: Boolean = false
 
         fun canShow(context: Context, options: LockScreenOptions): Boolean =
             options.enabled && options.unlockStyle != LockUnlockStyle.SYSTEM && Permissions.isDefaultHome(context)
+    }
+}
+
+
+// The off broadcast may precede the end of the screen-off animation.
+internal class LockDisplayPreparation(
+    private val context: Context,
+    private val onReady: () -> Unit,
+) : DisplayManager.DisplayListener {
+    private val handler = Handler(Looper.getMainLooper())
+    private val displays by lazy { context.getSystemService(DisplayManager::class.java) }
+    private var listening = false
+    private val expire = Runnable { cancel() }
+    private val begin = Runnable {
+        if (Build.VERSION.SDK_INT >= 36) {
+            displays.registerDisplayListener(context.mainExecutor, DisplayManager.EVENT_TYPE_DISPLAY_STATE, this)
+        } else {
+            displays.registerDisplayListener(this, handler)
+        }
+        listening = true
+        handler.postDelayed(expire, 2_000L)
+        prepareIfSettled()
+    }
+
+    fun schedule() {
+        cancel()
+        handler.postDelayed(begin, 480L)
+    }
+
+    fun cancel() {
+        handler.removeCallbacks(begin)
+        handler.removeCallbacks(expire)
+        if (listening) {
+            displays.unregisterDisplayListener(this)
+            listening = false
+        }
+    }
+
+    override fun onDisplayAdded(displayId: Int) = Unit
+    override fun onDisplayRemoved(displayId: Int) = Unit
+
+    override fun onDisplayChanged(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY) prepareIfSettled()
+    }
+
+    private fun prepareIfSettled() {
+        if (!listening || !LockScreenActivity.displayHasSettled(context)) return
+        cancel()
+        onReady()
     }
 }

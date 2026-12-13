@@ -86,11 +86,12 @@ fun LauncherTheme(
     settings: Settings,
     fx: com.example.expressivelauncher.ui.Fx,
     spec: ThemeSpec = LauncherThemes.Expressive,
+    systemColorsKey: Int = 0,
     content: @Composable () -> Unit,
 ) {
     val dark = isDarkFor(settings)
     val context = LocalContext.current
-    val target = remember(settings.colorSource, settings.seedColor, settings.amoled, settings.paletteStyle, settings.contrast, dark) {
+    val target = remember(settings.colorSource, settings.seedColor, settings.amoled, settings.paletteStyle, settings.contrast, dark, systemColorsKey) {
         resolveScheme(context, settings, dark)
     }
     // Смена системной темы, режима или акцента: цвета перетекают, а не перескакивают

@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import com.example.expressivelauncher.ui.components.scrollEdgeFade
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -131,23 +132,25 @@ float alphaAt(float2 q) {
 
 half4 main(float2 p) {
     half4 c = content.eval(p);
-    if (c.a < 0.01) return c;
     float a = float(c.a);
+    // Игнорируем прозрачный фон и мягкие тени виджета: блик рисуется только на реальной непрозрачной грани
+    if (a < 0.72) return c;
+    float solid = smoothstep(0.72, 0.96, a);
     float tl = alphaAt(p + float2(-w, -w));
     float br = alphaAt(p + float2(w, w));
     float tl2 = alphaAt(p + float2(-w * 0.5, -w * 0.5));
-    float edgeTL = a * (1.0 - min(tl, tl2));
-    float edgeBR = a * (1.0 - br);
+    float edgeTL = solid * (1.0 - smoothstep(0.25, 0.85, min(tl, tl2)));
+    float edgeBR = solid * (1.0 - smoothstep(0.25, 0.85, br));
     float2 uv = p / max(size, float2(1.0));
     float nearTL = clamp(1.0 - (uv.x + uv.y) * 1.25, 0.0, 1.0);
     float nearBR = clamp((uv.x + uv.y) * 1.25 - 1.25, 0.0, 1.0);
-    float g = k * (edgeTL * nearTL * nearTL * 1.1 + edgeBR * nearBR * nearBR * 0.6);
+    float g = k * (edgeTL * nearTL * nearTL * 1.05 + edgeBR * nearBR * nearBR * 0.58);
     if (full > 0.5) {
         float l = alphaAt(p + float2(-w, w));
         float r = alphaAt(p + float2(w, -w));
-        g = max(g, k * 0.45 * a * (1.0 - min(l, r)));
+        g = max(g, k * 0.42 * solid * (1.0 - smoothstep(0.25, 0.85, min(l, r))));
     }
-    g = clamp(g, 0.0, 1.0);
+    g = clamp(g, 0.0, 0.85);
     return half4(c.rgb + half3(g * a) * (1.0 - c.rgb), c.a);
 }
 """
@@ -180,12 +183,41 @@ private fun widgetCorner(): androidx.compose.ui.unit.Dp {
 private class WidgetBox(context: Context) : android.widget.FrameLayout(context) {
     var hostView: View? = null
 
-    override fun onDetachedFromWindow() {
+    fun attachHost(view: View) {
+        if (hostView === view && view.parent === this) return
+        detachHost()
+        (view.parent as? android.view.ViewGroup)?.removeView(view)
+        hostView = view
+        addView(
+            view,
+            LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    fun detachHost() {
         for (i in childCount - 1 downTo 0) {
             val child = getChildAt(i) ?: continue
             runCatching { super.removeView(child) }
         }
-        runCatching { super.onDetachedFromWindow() }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val hv = hostView
+        if (hv != null && hv.parent == null) {
+            runCatching {
+                addView(
+                    hv,
+                    LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+        }
     }
 
     override fun removeView(view: View?) { runCatching { super.removeView(view) } }
@@ -199,26 +231,34 @@ private class WidgetBox(context: Context) : android.widget.FrameLayout(context) 
 private fun WidgetView(item: HomeItem, holder: WidgetHolder, visible: State<Boolean>, modifier: Modifier, glint: GlintSpec?) {
     val density = LocalDensity.current
     var sizeDp by remember { mutableStateOf(0 to 0) }
+    var sizePx by remember { mutableStateOf(0 to 0) }
     val glassTheme = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
     val corner = if (glassTheme) 26.dp else widgetCorner()
+    val widgetShape = RoundedCornerShape(corner.coerceAtLeast(0.dp))
     AndroidView(
         factory = { ctx ->
             val box = WidgetBox(ctx)
-            box.hostView = holder.createView(ctx, item.widgetId) ?: View(ctx)
-            box.addView(box.hostView, android.widget.FrameLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            ))
+            holder.createView(ctx, item.widgetId)?.let { box.attachHost(it) }
             box
         },
         modifier = modifier
-            .clip(RoundedCornerShape(corner.coerceAtLeast(0.dp)))
-            .onSizeChanged { sizeDp = with(density) { it.width.toDp().value.toInt() to it.height.toDp().value.toInt() } },
-        onRelease = { },
+            .clip(widgetShape)
+            .onSizeChanged {
+                sizePx = it.width to it.height
+                sizeDp = with(density) { it.width.toDp().value.toInt() to it.height.toDp().value.toInt() }
+            },
+        onRelease = { box ->
+            // Отцепляем кэшированный hostView, чтобы он мог переиспользоваться на другой странице без ошибки parent
+            box.detachHost()
+        },
         update = { box ->
+            // Если при первом создании виджет ещё не был готов — подхватываем его, когда провайдер поднялся
+            if (box.hostView !is android.appwidget.AppWidgetHostView) {
+                holder.createView(box.context, item.widgetId)?.let { box.attachHost(it) }
+            }
             // Скрываем View в Android, чтобы анимация RemoteViews не продолжала рисоваться в RenderThread.
             box.visibility = if (visible.value) View.VISIBLE else View.INVISIBLE
-            val v = (box as? WidgetBox)?.hostView ?: box
+            val v = box.hostView ?: box
             if (Build.VERSION.SDK_INT >= 31) {
                 val background = v.findViewById<View>(android.R.id.background)
                 if (background != null && background !is android.view.ViewGroup && background !is android.widget.TextView) {
@@ -226,16 +266,26 @@ private fun WidgetView(item: HomeItem, holder: WidgetHolder, visible: State<Bool
                 }
             }
             if (Build.VERSION.SDK_INT >= 33) {
-                val key = glint?.let { Triple(it, v.width, v.height) }
-                if (v.getTag(R.id.widget_glint) != key) {
-                    v.setTag(R.id.widget_glint, key)
-                    v.setRenderEffect(if (glint != null && v.width > 0 && v.height > 0) widgetEdgeEffect(glint, density.density, v.width, v.height) else null)
+                val (pw, ph) = sizePx
+                val tagKey = if (glint != null && pw > 0 && ph > 0) Triple(pw, ph, glint) else null
+                if (v.getTag(R.id.widget_glint) != tagKey) {
+                    v.setTag(R.id.widget_glint, tagKey)
+                    v.setRenderEffect(
+                        if (tagKey != null) runCatching { widgetEdgeEffect(glint!!, density.density, pw, ph) }.getOrNull()
+                        else null,
+                    )
                 }
             }
             val (w, h) = sizeDp
             if (v is android.appwidget.AppWidgetHostView && w > 0 && h > 0 && holder.shouldSendSize(item.widgetId, w, h)) {
-                if (Build.VERSION.SDK_INT >= 31) v.updateAppWidgetSize(Bundle(), listOf(SizeF(w.toFloat(), h.toFloat())))
-                else @Suppress("DEPRECATION") v.updateAppWidgetSize(null, w, h, w, h)
+                val opts = Bundle().apply {
+                    putInt(android.appwidget.AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, w)
+                    putInt(android.appwidget.AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, w)
+                    putInt(android.appwidget.AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, h)
+                    putInt(android.appwidget.AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, h)
+                }
+                if (Build.VERSION.SDK_INT >= 31) v.updateAppWidgetSize(opts, listOf(SizeF(w.toFloat(), h.toFloat())))
+                else @Suppress("DEPRECATION") v.updateAppWidgetSize(opts, w, h, w, h)
             }
         },
     )
@@ -301,6 +351,7 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
         if (dark) Color.White.copy(alpha = 0.12f) else Color(0xFF767680).copy(alpha = 0.12f)
     } else cs.surfaceContainerHigh
     val dividerColor = if (dark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.07f)
+    val drag = rememberSheetDrag(onDismiss)
     val sheetShape = RoundedCornerShape(topStart = if (glass) 32.dp else 28.dp, topEnd = if (glass) 32.dp else 28.dp)
 
     Box(
@@ -319,7 +370,7 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
                     .imePadding(),
             ) {
                 // Верхняя ручка шторки (M3E Drag Handle: 32×4 dp)
-                Box(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxWidth().then(drag.handle).padding(top = 14.dp, bottom = 13.dp), contentAlignment = Alignment.Center) {
                     Box(
                         Modifier
                             .width(if (glass) 38.dp else 32.dp)
@@ -358,10 +409,8 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
                                     .padding(horizontal = 16.dp, vertical = 10.dp)
                                     .fillMaxWidth()
                                     .height(if (glass) 44.dp else 52.dp)
-                                    .liquidPress(glass)
                                     .clip(CircleShape)
                                     .background(searchBg)
-                                    .then(if (glass) Modifier.cornerGlints(CircleShape, 0.7f) else Modifier)
                                     .padding(horizontal = 16.dp),
                                 contentAlignment = Alignment.CenterStart,
                             ) {
@@ -392,13 +441,19 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
                                 )
                             }
 
+                            val widgetList = androidx.compose.foundation.lazy.rememberLazyListState()
                             LazyColumn(
-                                Modifier.fillMaxSize(),
+                                Modifier.fillMaxSize().scrollEdgeFade(
+                                    if (widgetList.canScrollBackward) 1.dp else 0.dp,
+                                    if (widgetList.canScrollForward) 1.dp else 0.dp,
+                                    sheetBg,
+                                ),
+                                state = widgetList,
                                 contentPadding = PaddingValues(
                                     start = if (glass) 0.dp else 16.dp,
                                     end = if (glass) 0.dp else 16.dp,
                                     top = 4.dp,
-                                    bottom = 24.dp,
+                                    bottom = 40.dp,
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(if (glass) 0.dp else 2.dp),
                             ) {
@@ -516,7 +571,7 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
                 }
             }
         }
-        val sheetMod = Modifier
+        val sheetMod = drag.panel
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(top = 36.dp)
             .fillMaxWidth()
@@ -524,7 +579,6 @@ fun WidgetPicker(vm: LauncherViewModel, onDismiss: () -> Unit, onPick: (AppWidge
         if (glass) {
             Box(
                 sheetMod
-                    .shadow(24.dp, sheetShape)
                     .clip(sheetShape)
                     .background(sheetBg),
             ) { sheetContent() }
@@ -557,8 +611,8 @@ private fun WidgetGroupDetail(
     val motion = MaterialTheme.motionScheme
     val pagerState = rememberPagerState { group.providers.size }
     val currentPair = group.providers.getOrNull(pagerState.currentPage) ?: group.providers.first()
-    val spanW = ceil(currentPair.second.minWidth / density.density / 72f).toInt().coerceIn(1, 5)
-    val spanH = ceil(currentPair.second.minHeight / density.density / 72f).toInt().coerceIn(1, 5)
+    val infoCur = currentPair.second
+    val (spanW, spanH) = widgetDefaultSpan(infoCur, density.density)
 
     Column(
         Modifier
@@ -582,10 +636,8 @@ private fun WidgetGroupDetail(
                 Box(
                     Modifier
                         .size(34.dp)
-                        .liquidPress()
                         .clip(CircleShape)
                         .background(if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.06f))
-                        .cornerGlints(CircleShape, 0.7f)
                         .clickable {
                             haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
                             onBack()
@@ -658,7 +710,7 @@ private fun WidgetGroupDetail(
                             .heightIn(min = 160.dp, max = 260.dp)
                             .shadow(16.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.18f), spotColor = Color.Black.copy(alpha = 0.18f))
                             .clip(cardShape)
-                            .background(if (dark) Color(0xFF2C2C2E) else Color.White)
+                            .background(if (glass) { if (dark) Color(0xFF2C2C2E) else Color.White } else cs.surfaceContainerHigh)
                             .border(0.8.dp, if (dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.05f), cardShape)
                             .padding(18.dp),
                         contentAlignment = Alignment.Center,
@@ -724,10 +776,8 @@ private fun WidgetGroupDetail(
                     .padding(bottom = 14.dp)
                     .fillMaxWidth()
                     .height(52.dp)
-                    .liquidPress()
                     .clip(CircleShape)
                     .background(Color(0xFF007AFF))
-                    .cornerGlints(CircleShape, 0.9f)
                     .clickable {
                         haptics.play(HapticKind.CLICK, HapticGroup.TOUCH)
                         onPick(currentPair.second)
@@ -767,4 +817,12 @@ private fun WidgetGroupDetail(
             }
         }
     }
+}
+
+internal fun widgetDefaultSpan(info: AppWidgetProviderInfo, density: Float): Pair<Int, Int> {
+    val width = if (Build.VERSION.SDK_INT >= 31 && info.targetCellWidth > 0) info.targetCellWidth
+        else ceil(info.minWidth / density / 72f).toInt()
+    val height = if (Build.VERSION.SDK_INT >= 31 && info.targetCellHeight > 0) info.targetCellHeight
+        else ceil(info.minHeight / density / 72f).toInt()
+    return width.coerceIn(1, 5) to height.coerceIn(1, 5)
 }

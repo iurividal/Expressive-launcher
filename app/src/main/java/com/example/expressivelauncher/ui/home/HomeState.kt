@@ -121,6 +121,8 @@ data class DrawerMenuTarget(val app: AppInfo, val anchor: Rect)
 interface HomeActions {
     /** Растёт при каждом нажатии «Домой»: сигнал вернуться на главную страницу. */
     val homePressSignal: Int
+    /** Растёт при вызове системного жеста ассистента (ACTION_ASSIST: кнопка питания / свайп из угла). */
+    val assistSignal: Int
     /** «Домой» нажали, уже находясь на столе, а не вернувшись из приложения. */
     val homeFromForeground: Boolean
     /** Растёт при каждом возвращении на рабочий стол: запускает волну значков. */
@@ -146,11 +148,12 @@ interface HomeActions {
     fun setLanguage(language: com.example.expressivelauncher.data.AppLanguage)
     fun setWallpaperScroll(position: Float, pages: Int)
     /** Под строкой состояния сейчас не обои, а поверхность приложения. */
-    fun setOverSurface(over: Boolean, forceLightIcons: Boolean)
+    fun setOverSurface(over: Boolean)
     fun pickIconTheme()
     fun pickAppIcon(app: AppInfo)
     fun openSettings()
     fun addWidget(info: android.appwidget.AppWidgetProviderInfo, spanX: Int, spanY: Int, page: Int)
+    fun reconfigureWidget(widgetId: Int)
     fun pickWallpaper()
     fun expandNotifications()
     fun openRecents()
@@ -165,7 +168,7 @@ interface HomeActions {
     fun exportLayout()
     fun importLayout()
     fun pickFont()
-    fun perform(action: GestureAction, openDrawer: () -> Unit, openSearch: () -> Unit) {
+    fun perform(action: GestureAction, openDrawer: () -> Unit, openSearch: () -> Unit, openAssistant: () -> Unit = {}) {
         when (action) {
             GestureAction.NONE -> Unit
             GestureAction.NOTIFICATIONS -> expandNotifications()
@@ -174,6 +177,7 @@ interface HomeActions {
             GestureAction.LOCK -> lockScreen()
             GestureAction.SETTINGS -> openSettings()
             GestureAction.SEARCH -> openSearch()
+            GestureAction.ASSISTANT -> openAssistant()
         }
     }
 }

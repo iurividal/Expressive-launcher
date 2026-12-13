@@ -122,8 +122,16 @@ class AppRepository(
     private val updatedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val overridesDir = File(context.filesDir, "icon_overrides")
+    private val appsCacheFile = File(context.filesDir, "apps_cache_v1.json")
     @Volatile
     private var overrideKeys: Set<String> = emptySet()
+
+    /** Кэш тем значков для индивидуальных иконок отдельных приложений (AppStyle.iconPackId). */
+    private val customPackCache = java.util.concurrent.ConcurrentHashMap<String, LoadedIconTheme>()
+
+    /** Подпись системных цветов Material You и ночного режима: динамические icon pack'и меняются вместе с ней. */
+    @Volatile
+    private var systemPaletteKey: String = computeSystemPaletteKey()
 
     // v11: прежний кэш мог хранить значок-«робота» Android или значок без монохромного слоя, снятый с устаревшего
     // описания активности во время обновления приложения. Ключ меняется вместе с темой значков, обновлением
@@ -158,12 +166,14 @@ class AppRepository(
 
     private val callback = object : LauncherApps.Callback() {
         override fun onPackageRemoved(packageName: String, user: UserHandle) {
+            customPackCache.remove("pack:$packageName")
             purgeIcons(packageName)
             refreshThemes()
             scheduleRefresh()
         }
 
         override fun onPackageAdded(packageName: String, user: UserHandle) {
+            customPackCache.remove("pack:$packageName")
             updatedAt.remove(packageName)
             stale += packageName
             eventAt[packageName] = SystemClock.elapsedRealtime()
@@ -172,6 +182,7 @@ class AppRepository(
         }
 
         override fun onPackageChanged(packageName: String, user: UserHandle) {
+            customPackCache.remove("pack:$packageName")
             purgeIcons(packageName)
             scheduleRefresh()
         }
@@ -189,7 +200,17 @@ class AppRepository(
 
     init {
         launcherApps.registerCallback(callback)
-        // Список приложений не ждёт тем значков: на холодном старте стол появляется сразу, а не через секунду
+        // Быстро читаем сохранённый снимок списка приложений и ключи своих значков, чтобы после убийства
+        // процесса системой (например, OneKeyClean на HyperOS) стол и док появились сразу, без 2-секундной пустоты
+        runCatching { overrideKeys = overridesDir.list()?.map { it.removeSuffix(".png") }?.toSet().orEmpty() }
+        val cachedApps = readAppsCache()
+        if (cachedApps.isNotEmpty()) {
+            byKey = cachedApps.associateBy { it.key }
+            _apps.value = cachedApps
+        }
+        // Если системные значки — тема не нужна, значки можно читать с диска мгновенно
+        if (iconThemeId.isEmpty()) iconsReady.complete(Unit)
+        // Список приложений не ждёт тем значков: обновляем реальный список в фоне
         scheduleRefresh(0)
         // Сжатие растров не задерживает появление значка. Очередь ограничена по памяти.
         scope.launch(Dispatchers.IO) {
@@ -203,15 +224,13 @@ class AppRepository(
             // Кэши прошлых версий значков больше не читаются: раньше чистились только перечисленные папки,
             // и v8 с v9 оставались у всех навсегда
             runCatching { context.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("icons_v") && f.name != DISK_DIR_NAME }?.forEach { it.deleteRecursively() } }
-            runCatching { overrideKeys = overridesDir.list()?.map { it.removeSuffix(".png") }?.toSet().orEmpty() }
             try {
-                // Ошибка разбора одного набора не должна оставить лаунчер без значков вообще:
-                // iconsReady обязательно завершаем, иначе icon() будет ждать его вечно
-                runCatching { themes.refresh() }
+                // Сначала грузим только выбранную тему, не тормозя показ значков сканированием всех пакетов
                 runCatching { if (iconThemeId.isNotEmpty()) theme = themes.load(iconThemeId) }
             } finally {
-                iconsReady.complete(Unit)
+                if (!iconsReady.isCompleted) iconsReady.complete(Unit)
             }
+            runCatching { themes.refresh() }
             diskMutex.withLock { trimDisk() }
         }
     }
@@ -229,8 +248,111 @@ class AppRepository(
             _apps.value = list
             _loaded.value = true
             bumpEpoch()
+            scope.launch(Dispatchers.IO) { writeAppsCache(list) }
             preloadIcons(list)
         }
+    }
+
+    private fun readAppsCache(): List<AppInfo> = runCatching {
+        if (!appsCacheFile.exists()) return emptyList()
+        val arr = org.json.JSONArray(appsCacheFile.readText())
+        val out = ArrayList<AppInfo>(arr.length())
+        val usersBySerial = HashMap<Long, UserHandle>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val serial = o.optLong("s", -1L)
+            if (serial < 0L) continue
+            val user = usersBySerial.getOrPut(serial) {
+                userManager.getUserForSerialNumber(serial) ?: continue
+            }
+            val pkg = o.optString("p").takeIf { it.isNotEmpty() } ?: continue
+            val cls = o.optString("c").takeIf { it.isNotEmpty() } ?: continue
+            val key = o.optString("k").takeIf { it.isNotEmpty() } ?: "$pkg/$cls#$serial"
+            val label = o.optString("l").ifBlank { pkg }
+            val upd = o.optLong("u", -1L)
+            if (upd >= 0L) updatedAt.putIfAbsent(pkg, upd)
+            out += AppInfo(
+                key = key,
+                packageName = pkg,
+                className = cls,
+                label = label,
+                user = user,
+                userSerial = serial,
+                isWork = o.optBoolean("w", false),
+                installTime = o.optLong("t", 0L),
+                isSystem = o.optBoolean("y", false),
+                category = o.optInt("category", ApplicationInfo.CATEGORY_UNDEFINED),
+            )
+        }
+        out
+    }.getOrDefault(emptyList())
+
+    private fun writeAppsCache(list: List<AppInfo>) {
+        runCatching {
+            val arr = org.json.JSONArray()
+            for (a in list) {
+                val upd = updatedAt.getOrPut(a.packageName) {
+                    runCatching { context.packageManager.getPackageInfo(a.packageName, 0).lastUpdateTime }.getOrDefault(-1L)
+                }
+                arr.put(
+                    org.json.JSONObject()
+                        .put("k", a.key)
+                        .put("p", a.packageName)
+                        .put("c", a.className)
+                        .put("l", a.label)
+                        .put("s", a.userSerial)
+                        .put("w", a.isWork)
+                        .put("t", a.installTime)
+                        .put("y", a.isSystem)
+                        .put("category", a.category)
+                        .put("u", upd),
+                )
+            }
+            val tmp = File(appsCacheFile.parentFile, "${appsCacheFile.name}.tmp")
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(appsCacheFile)) {
+                tmp.copyTo(appsCacheFile, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    /** Подпись текущей системной палитры и темы (день/ночь). */
+    private fun computeSystemPaletteKey(): String {
+        val night = context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        if (Build.VERSION.SDK_INT < 31) return "n$night"
+        val res = context.resources
+        val a1 = runCatching { res.getColor(android.R.color.system_accent1_500, null) }.getOrDefault(0)
+        val a1l = runCatching { res.getColor(android.R.color.system_accent1_100, null) }.getOrDefault(0)
+        val a2 = runCatching { res.getColor(android.R.color.system_accent2_500, null) }.getOrDefault(0)
+        val n1 = runCatching { res.getColor(android.R.color.system_neutral1_900, null) }.getOrDefault(0)
+        return "n$night|$a1|$a1l|$a2|$n1"
+    }
+
+    /**
+     * Вызывается при смене обоев, палитры Material You или тёмного режима.
+     * Перезагружает ресурсы динамических icon pack'ов (Lawnicons, !Material Icons и др.) и сбрасывает кэш в памяти.
+     */
+    fun checkSystemColorsChanged(force: Boolean = false): Boolean {
+        val next = computeSystemPaletteKey()
+        if (!force && next == systemPaletteKey) return false
+        systemPaletteKey = next
+        val id = iconThemeId
+        themeJob?.cancel()
+        themeJob = scope.launch(Dispatchers.Default) {
+            val loaded = runCatching { if (id.isEmpty()) null else themes.load(id) }.getOrNull()
+            if (!isActive) return@launch
+            synchronized(cache) {
+                if (id == iconThemeId) theme = loaded
+                customPackCache.clear()
+                diskGeneration++
+                cache.evictAll()
+            }
+            com.example.expressivelauncher.ui.components.IconBitmaps.clear()
+            bumpEpoch()
+            preloadIcons(_apps.value)
+        }
+        return true
     }
 
     private suspend fun bumpEpoch() = withContext(Dispatchers.Main) { iconEpoch++ }
@@ -255,6 +377,7 @@ class AppRepository(
                     isWork = isWork,
                     installTime = info.firstInstallTime,
                     isSystem = info.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                    category = info.applicationInfo.category,
                 )
             }
         }
@@ -284,14 +407,18 @@ class AppRepository(
     private fun loadIcon(app: AppInfo): AppIcon? {
         cache.get(app.key)?.let { return it }
         val (themeId, loadedTheme, generation) = synchronized(cache) { Triple(iconThemeId, theme, diskGeneration) }
+        val paletteKey = systemPaletteKey
+        val style = AppStyles.of(app.key)
+        val perAppPackId = style?.iconPackId?.takeIf { it.isNotBlank() }
+        val perAppDrawable = style?.iconDrawable?.takeIf { it.isNotBlank() }
         return runCatching {
             loadOverride(app)?.let { cache.put(app.key, it); return@runCatching it }
-            val dk = diskKey(app, themeId)
+            val dk = diskKey(app, themeId, paletteKey, perAppPackId, perAppDrawable)
             val disk = dk?.let(::readDisk)
             if (disk != null) {
-                // Если тему успели сменить, не кладём значок прошлой темы в общий кэш
+                // Если тему или системные цвета успели сменить, не кладём устаревший значок в общий кэш
                 synchronized(cache) {
-                    if (themeId == iconThemeId && generation == diskGeneration) cache.put(app.key, disk)
+                    if (themeId == iconThemeId && generation == diskGeneration && paletteKey == systemPaletteKey) cache.put(app.key, disk)
                 }
                 return@runCatching disk
             }
@@ -308,10 +435,12 @@ class AppRepository(
             val transient = settling || (broken && retries < MAX_BROKEN_RETRIES)
             if (transient) scheduleReread(pkg, if (settling) SETTLE_MS - (sinceEvent ?: 0L) + 500L else BROKEN_RETRY_DELAY_MS, countRetry = !settling)
             else if (!broken) brokenRetries.remove(pkg)
-            val icon = loadThemed(app, sys, loadedTheme) ?: render(sys ?: return@runCatching null, app)
-            // Тему успели сменить, пока рисовали: этот значок принадлежит прошлой теме, в кэш его нельзя
+            val icon = loadPerAppPackIcon(app, sys, perAppPackId, perAppDrawable, themeId, loadedTheme)
+                ?: loadThemed(app, sys, loadedTheme)
+                ?: render(sys ?: return@runCatching null, app)
+            // Тему или цвета успели сменить, пока рисовали: этот значок принадлежит прошлой теме, в кэш его нельзя
             if (!transient) synchronized(cache) {
-                if (themeId == iconThemeId && generation == diskGeneration) {
+                if (themeId == iconThemeId && generation == diskGeneration && paletteKey == systemPaletteKey) {
                     cache.get(app.key)?.let { return@runCatching it }
                     cache.put(app.key, icon)
                     if (dk != null) diskQueue.trySend(DiskWrite(dk, icon, generation))
@@ -319,6 +448,24 @@ class AppRepository(
             }
             icon
         }.getOrNull()
+    }
+
+    private fun loadPerAppPackIcon(
+        app: AppInfo,
+        sys: Drawable?,
+        packId: String?,
+        drawableName: String?,
+        activeThemeId: String,
+        activeTheme: LoadedIconTheme?,
+    ): AppIcon? {
+        if (packId == null || drawableName == null) return null
+        val loaded = if (packId == activeThemeId && activeTheme != null) activeTheme
+        else customPackCache.getOrPut(packId) { themes.load(packId) ?: return null }
+        val d = loaded.drawable(drawableName) ?: return null
+        val icon = renderPackIcon(d)
+        if (icon.mono != null) return icon
+        val native = nativeMono(app, sys) ?: return icon
+        return AppIcon(icon.image, icon.legacy, native.asImageBitmap(), icon.custom, icon.accent, icon.fg, monoNative = true)
     }
 
     private val retryPending = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -346,13 +493,27 @@ class AppRepository(
 
     // ---------- Дисковый кэш значков: на холодном старте значки читаются готовыми, а не рисуются заново ----------
 
-    /** Ключ меняется вместе с темой значков, обновлением приложения и размером — устаревший файл просто не найдётся. */
-    private fun diskKey(app: AppInfo, themeId: String): String? {
+    /** Ключ меняется вместе с темой значков, системной палитрой, обновлением приложения/набора и размером. */
+    private fun diskKey(
+        app: AppInfo,
+        themeId: String,
+        paletteKey: String,
+        perAppPackId: String?,
+        perAppDrawable: String?,
+    ): String? {
         val updated = updatedAt.getOrPut(app.packageName) {
             runCatching { context.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime }.getOrDefault(-1L)
         }
         if (updated < 0) return null
-        return sha("${app.key}|$themeId|$updated|$iconPx")
+        val effectivePack = perAppPackId ?: themeId
+        val packUpdated = if (effectivePack.startsWith("pack:")) {
+            val packPkg = effectivePack.removePrefix("pack:")
+            updatedAt.getOrPut(packPkg) {
+                runCatching { context.packageManager.getPackageInfo(packPkg, 0).lastUpdateTime }.getOrDefault(0L)
+            }
+        } else 0L
+        val perAppPart = if (perAppPackId != null && perAppDrawable != null) "|p:$perAppPackId/$perAppDrawable" else ""
+        return sha("${app.key}|$themeId|$packUpdated|$paletteKey|$updated|$iconPx$perAppPart")
     }
 
     private fun readDisk(key: String): AppIcon? = runCatching {
@@ -786,11 +947,30 @@ class AppRepository(
             synchronized(cache) {
                 theme = loaded
                 iconThemeId = id
+                diskGeneration++
                 cache.evictAll()
             }
+            com.example.expressivelauncher.ui.components.IconBitmaps.clear()
             bumpEpoch()
             preloadIcons(_apps.value)
         }
+    }
+
+    /** Загружает тему значков для экрана выбора отдельного значка приложения. */
+    suspend fun loadThemeForPicker(id: String): LoadedIconTheme? = withContext(Dispatchers.Default) {
+        if (id == iconThemeId && theme != null) theme
+        else customPackCache[id] ?: themes.load(id)?.also { customPackCache[id] = it }
+    }
+
+    /** Рендерит один значок из набора для сетки выбора в [AppStyleSheet]. */
+    suspend fun renderThemeDrawable(loaded: LoadedIconTheme, name: String): ImageBitmap? = withContext(Dispatchers.Default) {
+        runCatching { loaded.drawable(name)?.let { renderPackIcon(it).image } }.getOrNull()
+    }
+
+    /** Сбрасывает кэш одного приложения (после выбора или сброса значка из набора). */
+    fun invalidateAppIcon(appKey: String) {
+        cache.remove(appKey)
+        scope.launch(Dispatchers.Main) { iconEpoch++ }
     }
 
     /** Значки для карточки темы в настройках; в общий кэш не попадают. */
@@ -864,7 +1044,7 @@ class AppRepository(
         overrideFile(app.key).delete()
         overrideKeys = overrideKeys - sha(app.key)
         cache.remove(app.key)
-        iconEpoch++
+        scope.launch(Dispatchers.Main) { iconEpoch++ }
     }
 
     // ---------- Запуск и действия ----------

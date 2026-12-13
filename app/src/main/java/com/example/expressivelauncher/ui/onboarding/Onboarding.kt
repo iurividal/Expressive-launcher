@@ -104,7 +104,7 @@ import com.example.expressivelauncher.ui.settings.LocalSectionCounter
 import com.example.expressivelauncher.ui.settings.MiniDesktop
 import com.example.expressivelauncher.ui.settings.SettingsSection
 import com.example.expressivelauncher.ui.settings.SliderItem
-import com.example.expressivelauncher.ui.settings.ThemeCards
+import com.example.expressivelauncher.ui.settings.ThemeCarousel
 import com.example.expressivelauncher.ui.settings.ThemeModeItem
 import com.example.expressivelauncher.ui.settings.ToggleItem
 import com.example.expressivelauncher.ui.settings.panelColor
@@ -362,7 +362,7 @@ private fun ColumnScope.ThemeStep(vm: LauncherViewModel) {
     val switch = rememberThemeSwitch()
     StepHeader(R.string.onb_theme_title, R.string.onb_theme_sub)
     // Выбор применяется сразу: следующие шаги уже в выбранной теме
-    ThemeCards(s.style, s, previewHeight = 156.dp) { spec -> switch { vm.updateSettings { it.copy(style = spec.style) } } }
+    ThemeCarousel(LauncherThemes.of(s.style)) { spec -> vm.updateSettings { it.copy(style = spec.style) } }
     // Liquid Glass лучше всего выглядит со значками в стиле iOS 26: подсказка и выбор установленного набора
     if (s.style == com.example.expressivelauncher.data.LauncherStyle.LIQUID_GLASS) {
         SettingsSection(stringResource(R.string.onb_icon_pack_title)) {
@@ -422,6 +422,7 @@ private fun ColumnScope.BehaviorStep(vm: LauncherViewModel) {
         GestureAction.RECENTS to stringResource(R.string.gesture_recents),
         GestureAction.LOCK to stringResource(R.string.gesture_lock),
         GestureAction.SETTINGS to stringResource(R.string.gesture_settings),
+        GestureAction.ASSISTANT to stringResource(R.string.gesture_assistant),
     )
     StepHeader(R.string.onb_behavior_title, R.string.onb_behavior_sub)
     SettingsSection(stringResource(R.string.onb_gestures)) {

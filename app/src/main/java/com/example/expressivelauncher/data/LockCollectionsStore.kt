@@ -162,6 +162,9 @@ object LockCollectionsStore {
         put("fpOffsetY", options.fingerprintOffsetY.toDouble())
         put("notifPos", options.notificationsPosition.toDouble())
         put("useAccent", options.useAccent)
+        put("clockColor", options.clockColor)
+        put("clockOpacity", options.clockOpacity.toDouble())
+        put("clockBlur", options.clockBlur.toDouble())
         put("leftShortcut", options.leftShortcut.name)
         put("rightShortcut", options.rightShortcut.name)
     }
@@ -176,7 +179,7 @@ object LockCollectionsStore {
             enabled = true,
             face = enumOf("face", d.face, LockClockFace.entries.toTypedArray()),
             width = o.optDouble("width", d.width.toDouble()).toFloat().coerceIn(0.6f, 1.2f),
-            height = o.optDouble("height", d.height.toDouble()).toFloat().coerceIn(0.7f, 3.2f),
+            height = o.optDouble("height", d.height.toDouble()).toFloat().coerceIn(0.7f, LOCK_CLOCK_GLASS_MAX_HEIGHT),
             depth = o.optDouble("depth", d.depth.toDouble()).toFloat().coerceIn(0.5f, 1.9f),
             roundness = o.optDouble("roundness", d.roundness.toDouble()).toFloat().coerceIn(0f, 1f),
             date = o.optBoolean("date", d.date),
@@ -191,6 +194,9 @@ object LockCollectionsStore {
             fingerprintOffsetY = o.optDouble("fpOffsetY", d.fingerprintOffsetY.toDouble()).toFloat().coerceIn(-36f, 240f),
             notificationsPosition = o.optDouble("notifPos", d.notificationsPosition.toDouble()).toFloat().coerceIn(0f, 1f),
             useAccent = o.optBoolean("useAccent", d.useAccent),
+            clockColor = o.optInt("clockColor", 0),
+            clockOpacity = o.optDouble("clockOpacity", d.clockOpacity.toDouble()).toFloat().coerceIn(0f, 1f),
+            clockBlur = o.optDouble("clockBlur", d.clockBlur.toDouble()).toFloat().coerceIn(0f, 1f),
             leftShortcut = enumOf("leftShortcut", d.leftShortcut, LockShortcut.entries.toTypedArray()),
             rightShortcut = enumOf("rightShortcut", d.rightShortcut, LockShortcut.entries.toTypedArray()),
         )

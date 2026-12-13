@@ -3,13 +3,8 @@
 package com.example.expressivelauncher.ui.settings
 
 import android.os.Build
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Animation
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Email
@@ -42,10 +36,8 @@ import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,7 +49,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -71,13 +62,10 @@ import com.example.expressivelauncher.R
 import com.example.expressivelauncher.data.ColorSource
 import com.example.expressivelauncher.data.GlassIconStyle
 import com.example.expressivelauncher.data.IconHighlight
-import com.example.expressivelauncher.data.LauncherStyle
 import com.example.expressivelauncher.data.Settings
 import com.example.expressivelauncher.data.ThemeMode
-import com.example.expressivelauncher.ui.components.glassEdge
 import com.example.expressivelauncher.ui.components.toComposeShape
 import com.example.expressivelauncher.ui.theme.LauncherThemes
-import com.example.expressivelauncher.ui.theme.LocalThemeSpec
 import com.example.expressivelauncher.ui.theme.SeedColors
 import com.example.expressivelauncher.ui.theme.ThemeOption
 import com.example.expressivelauncher.ui.theme.ThemeSpec
@@ -93,72 +81,12 @@ val dynamicColorSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSIO
 fun ThemesPage(vm: LauncherViewModel) {
     val s by vm.settings.collectAsState()
     val switch = rememberThemeSwitch()
-    SettingsSection(stringResource(R.string.themes_choose)) {
-        ThemeCards(s.style, s) { spec -> switch { vm.updateSettings { it.copy(style = spec.style) } } }
+    ThemeCarousel(LauncherThemes.of(s.style)) { spec ->
+        vm.updateSettings { it.copy(style = spec.style) }
     }
-    ThemeOptionsSection(vm, LauncherThemes.of(s.style))
-    SettingsSection(stringResource(R.string.appearance_mode)) { ThemeModeItem(vm) }
-}
-
-/** Карточки трёх тем с живым мини-столом в каждой; выбранная отмечена. */
-@Composable
-fun ThemeCards(selected: LauncherStyle, s: Settings, previewHeight: Dp = 150.dp, onSelect: (ThemeSpec) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        for (spec in LauncherThemes.all) {
-            ThemeCard(spec, spec.style == selected, s, previewHeight) { onSelect(spec) }
-        }
-    }
-}
-
-@Composable
-private fun ThemeCard(spec: ThemeSpec, selected: Boolean, s: Settings, previewHeight: Dp, onClick: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    val current = LocalThemeSpec.current
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    // Морфинг карточки при нажатии (M3 Expressive: углы сжимаются) и выборе — только в темах с морфингом
-    val corner by animateDpAsState(
-        when {
-            !current.morph -> 16.dp
-            pressed -> 14.dp
-            selected -> 28.dp
-            else -> 22.dp
-        },
-        MaterialTheme.motionScheme.fastSpatialSpec(), label = "themeCardCorner",
-    )
-    val scale by animateFloatAsState(if (pressed && current.morph) 0.97f else 1f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "themeCardScale")
-    val shape = RoundedCornerShape(corner.coerceAtLeast(0.dp))
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(shape)
-            .background(panelColor(if (selected) cs.primaryContainer else cs.surfaceBright))
-            .glassEdge(shape, colored = true)
-            .border(if (selected) 3.dp else 0.dp, if (selected) cs.primary else Color.Transparent, shape)
-            .clickable(interactionSource = interaction, indication = androidx.compose.material3.ripple()) { onClick() }
-            .padding(10.dp),
-    ) {
-        MiniDesktop(spec, s, Modifier.fillMaxWidth().height(previewHeight))
-        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(spec.icon, null, tint = if (selected) cs.onPrimaryContainer else cs.primary)
-            Spacer(Modifier.size(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    stringResource(spec.title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                    color = if (selected) cs.onPrimaryContainer else cs.onSurface,
-                )
-                Text(
-                    stringResource(spec.tagline), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = if (selected) cs.onPrimaryContainer.copy(alpha = 0.8f) else cs.onSurfaceVariant,
-                )
-            }
-            if (selected) {
-                Box(Modifier.size(28.dp).clip(CircleShape).background(cs.primary), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Check, null, tint = cs.onPrimary, modifier = Modifier.size(18.dp))
-                }
-            }
-        }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ThemeOptionsSection(vm, LauncherThemes.of(s.style))
+        SettingsSection(stringResource(R.string.appearance_mode)) { ThemeModeItem(vm) }
     }
 }
 
@@ -372,7 +300,7 @@ fun DynamicColorItems(vm: LauncherViewModel) {
 fun ThemeOptionsSection(vm: LauncherViewModel, spec: ThemeSpec) {
     val s by vm.settings.collectAsState()
     fun upd(f: (Settings) -> Settings) = vm.updateSettings(f)
-    SettingsSection(stringResource(R.string.theme_settings_of, stringResource(spec.title))) {
+    SettingsSection(stringResource(R.string.theme_preferences)) {
         LauncherWallpaperItems(vm)
         if (ThemeOption.BLUR_STRENGTH in spec.options) {
             SliderItem(Icons.Rounded.BlurOn, stringResource(R.string.blur_strength), s.blurStrength, 0.25f..2f, { "${(it * 100).roundToInt()}%" }, steps = 6) { v ->
@@ -381,6 +309,10 @@ fun ThemeOptionsSection(vm: LauncherViewModel, spec: ThemeSpec) {
             if (Build.VERSION.SDK_INT < 31) InfoItem(stringResource(R.string.glass_no_blur_old_android))
         }
         if (ThemeOption.GLASS_OPACITY in spec.options) {
+            SliderItem(
+                Icons.Rounded.BlurOn, stringResource(R.string.glass_fluidity), s.glassFluidity / 1.5f,
+                0.2f..2f, { "${(it * 100).roundToInt()}%" }, steps = 17,
+            ) { v -> upd { it.copy(glassFluidity = v * 1.5f) } }
             // Показываем прозрачность, храним плотность тонировки
             SliderItem(Icons.Rounded.Opacity, stringResource(R.string.glass_transparency), 1f - s.glassOpacity, 0.2f..0.85f, { "${(it * 100).roundToInt()}%" }, steps = 12) { v ->
                 upd { it.copy(glassOpacity = 1f - v) }

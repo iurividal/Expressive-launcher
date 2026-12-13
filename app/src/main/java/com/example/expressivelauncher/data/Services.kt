@@ -22,6 +22,7 @@ import android.app.PendingIntent
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import com.example.expressivelauncher.LauncherApp
+import com.example.expressivelauncher.LockDisplayPreparation
 import com.example.expressivelauncher.LockScreenActivity
 
 /** Элемент уведомления для отображения на экране блокировки в стиле Liquid Glass. */
@@ -175,39 +176,24 @@ class BadgeListenerService : NotificationListenerService() {
 class GestureAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var observingWake = false
-    private val wakeAttempt1 = Runnable { showLockScreenIfLocked(preArm = false) }
-    private val wakeAttempt2 = Runnable { showLockScreenIfLocked(preArm = false) }
-    private val wakeAttempt3 = Runnable { showLockScreenIfLocked(preArm = false) }
-    private val preArmLockScreen = Runnable { preArmOnScreenOff() }
+    private val sleepingLock = LockDisplayPreparation(this) { showLockScreenIfLocked(preparing = true) }
+    private val wakeRetry = Runnable { showLockScreenIfLocked() }
     private val wakeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             cancelPending()
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // Поднимаем экран блокировки ЗАРАНЕЕ пока дисплей погашен: при пробуждении он уже
-                    // отрисован на 0-м кадре — без 1-секундной вспышки стокового экрана блокировки.
-                    preArmOnScreenOff()
-                    handler.postDelayed(preArmLockScreen, 250L)
+                    val options = (application as LauncherApp).settings.state.value.lockScreen
+                    if (LockScreenActivity.canShow(this@GestureAccessibilityService, options)) sleepingLock.schedule()
                 }
-                Intent.ACTION_SCREEN_ON -> {
-                    if (!LockScreenActivity.isVisible) {
-                        showLockScreenIfLocked()
-                        // Запуск может вернуться раньше, чем Android выведет Activity на экран.
-                        handler.postDelayed(wakeAttempt1, 80L)
-                        handler.postDelayed(wakeAttempt2, 220L)
-                        handler.postDelayed(wakeAttempt3, 450L)
-                    }
-                }
-                Intent.ACTION_USER_PRESENT -> cancelPending()
+                Intent.ACTION_SCREEN_ON -> if (!showLockScreenIfLocked()) handler.postDelayed(wakeRetry, 180L)
             }
         }
     }
 
     private fun cancelPending() {
-        handler.removeCallbacks(wakeAttempt1)
-        handler.removeCallbacks(wakeAttempt2)
-        handler.removeCallbacks(wakeAttempt3)
-        handler.removeCallbacks(preArmLockScreen)
+        handler.removeCallbacks(wakeRetry)
+        sleepingLock.cancel()
     }
 
     override fun onServiceConnected() {
@@ -239,35 +225,18 @@ class GestureAccessibilityService : AccessibilityService() {
         observingWake = false
     }
 
-    private fun lockLaunchIntent(preArm: Boolean): Intent =
-        Intent(this, LockScreenActivity::class.java)
-            .putExtra(LockScreenActivity.EXTRA_PREARM, preArm)
-            .addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
-                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
-            )
-
-    private fun preArmOnScreenOff() {
+    private fun showLockScreenIfLocked(preparing: Boolean = false): Boolean {
         val options = (application as LauncherApp).settings.state.value.lockScreen
-        if (!LockScreenActivity.canShow(this, options)) return
-        if (getSystemService(PowerManager::class.java).isInteractive) return
-        if (LockScreenActivity.isVisible) return
-        runCatching { startActivity(lockLaunchIntent(preArm = true)) }
-    }
-
-    private fun showLockScreenIfLocked(preArm: Boolean = false) {
-        val options = (application as LauncherApp).settings.state.value.lockScreen
-        if (!LockScreenActivity.canShow(this, options)) return
-        if (LockScreenActivity.isVisible) return
-        if (!getSystemService(PowerManager::class.java).isInteractive ||
-            !getSystemService(KeyguardManager::class.java).isKeyguardLocked
-        ) return
-        runCatching {
-            startActivity(lockLaunchIntent(preArm = preArm))
-        }
+        if (!LockScreenActivity.canShow(this, options) || LockScreenActivity.isVisible) return true
+        val displayReady = if (preparing) LockScreenActivity.displayHasSettled(this)
+            else getSystemService(PowerManager::class.java).isInteractive
+        if (!displayReady || !getSystemService(KeyguardManager::class.java).isKeyguardLocked) return false
+        val launch = Intent(this, LockScreenActivity::class.java).putExtra(LockScreenActivity.EXTRA_PREPARE, preparing).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+        )
+        return runCatching { startActivity(launch) }.isSuccess
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit

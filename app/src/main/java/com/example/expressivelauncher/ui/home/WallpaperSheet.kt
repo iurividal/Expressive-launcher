@@ -53,13 +53,10 @@ import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -173,8 +170,14 @@ fun AnimatedVisibilityScope.WallpaperSheet(vm: LauncherViewModel, onDismiss: () 
         }
     }
 
-    val studioBg = if (theme.glass) Color.Black else cs.surface
-    val cardBg = if (theme.glass) Color(0xFF1C1C1E) else cs.surfaceContainerHigh
+    val lightGlass = theme.glass && com.example.expressivelauncher.ui.lightGlassSurface()
+    val studioBg = when {
+        lightGlass -> Color(0xFFF2F2F7)
+        theme.glass -> Color(0xFF0B0C10)
+        else -> cs.surface
+    }
+    val studioInk = if (lightGlass) Color(0xFF1C1C1E) else Color.White
+    val cardBg = cs.surfaceContainerHigh
     val cardCorner = theme.uniformCorner ?: 36.dp
 
     Box(
@@ -417,72 +420,14 @@ fun AnimatedVisibilityScope.WallpaperSheet(vm: LauncherViewModel, onDismiss: () 
                 WallpaperTarget.HOME to stringResource(R.string.wallpaper_apply_home),
                 WallpaperTarget.LOCK to stringResource(R.string.wallpaper_apply_lock),
             )
-            if (theme.glass) {
-                Row(
-                    Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                        .cornerGlints(CircleShape, 0.55f)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    targets.forEach { (t, label) ->
-                        val active = target == t
-                        Box(
-                            Modifier
-                                .liquidPress()
-                                .clip(CircleShape)
-                                .background(if (active) Color.White.copy(alpha = 0.26f) else Color.Transparent)
-                                .then(if (active) Modifier.cornerGlints(CircleShape, 0.7f) else Modifier)
-                                .clickable {
-                                    haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
-                                    target = t
-                                }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            Text(label, color = Color.White.copy(alpha = if (active) 1f else 0.65f), fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-                ) {
-                    targets.forEachIndexed { idx, (t, label) ->
-                        val weight = (label.length.coerceAtLeast(6)).toFloat()
-                        ToggleButton(
-                            checked = target == t,
-                            onCheckedChange = {
-                                haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
-                                target = t
-                            },
-                            shapes = when (idx) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                targets.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            },
-                            colors = ToggleButtonDefaults.colors(
-                                containerColor = cs.surfaceContainerHigh,
-                                contentColor = cs.onSurfaceVariant,
-                                checkedContainerColor = cs.secondaryContainer,
-                                checkedContentColor = cs.onSecondaryContainer,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 6.dp),
-                            modifier = Modifier.weight(weight).heightIn(min = 40.dp),
-                        ) {
-                            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
+            com.example.expressivelauncher.ui.settings.ButtonGroup(targets, target) { target = it }
 
             Spacer(Modifier.height(12.dp))
 
             // ---------- Лента встроенных коллекций ----------
             BuiltinWallpaperStrip(
                 selected = selectedPreset,
-                onDarkSurface = theme.glass,
+                onDarkSurface = theme.glass && !lightGlass,
                 onPick = { preset ->
                     haptics.play(HapticKind.TICK, HapticGroup.TOUCH)
                     selectedPreset = preset
@@ -542,7 +487,7 @@ fun AnimatedVisibilityScope.WallpaperSheet(vm: LauncherViewModel, onDismiss: () 
                     },
                 )
 
-                val divColor = if (theme.glass) Color.White.copy(alpha = 0.22f) else cs.outlineVariant
+                val divColor = if (theme.glass) studioInk.copy(alpha = 0.22f) else cs.outlineVariant
                 Box(Modifier.width(1.dp).height(38.dp).background(divColor))
 
                 StudioCircleButton(
@@ -610,17 +555,17 @@ private fun StudioCircleButton(
     )
     val btnShape = if (theme.glass) CircleShape else RoundedCornerShape(corner.coerceAtLeast(0.dp))
     val bg = when {
-        theme.glass -> if (selected) Color.White.copy(alpha = 0.30f) else Color(0xFF242428)
+        theme.glass -> if (selected) cs.onSurface.copy(alpha = 0.20f) else cs.surfaceContainerHigh
         selected -> cs.primaryContainer
         else -> cs.surfaceContainerHigh
     }
     val iconTint = when {
-        theme.glass -> Color.White
+        theme.glass -> cs.onSurface
         selected -> cs.onPrimaryContainer
         else -> cs.onSurfaceVariant
     }
     val labelColor = when {
-        theme.glass -> Color.White.copy(alpha = if (selected) 1f else 0.72f)
+        theme.glass -> cs.onSurface.copy(alpha = if (selected) 1f else 0.76f)
         selected -> cs.onSurface
         else -> cs.onSurfaceVariant
     }
