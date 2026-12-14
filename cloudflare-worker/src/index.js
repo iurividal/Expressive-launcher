@@ -17,9 +17,9 @@ const FALLBACK_MODELS = [
 
 const DAILY_NEURON_CAP = 9200;
 const PER_CLIENT_MINUTE_LIMIT = 15;
-const PER_CLIENT_DAY_LIMIT = 150;
+const PER_CLIENT_DAY_LIMIT = 83;
 const MAX_BODY_BYTES = 32 * 1024;
-const MAX_MESSAGES = 16;
+const MAX_MESSAGES = 8;
 const MAX_MESSAGE_CHARS = 1600;
 
 const VALID_EMOTIONS = new Set([
@@ -212,19 +212,60 @@ function sseChunk(eventName, payload) {
   return `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
+// Локальные счётчики изолята: минутный лимит работает без записей в KV (0 KV put),
+// а дневной продолжает защищать от спама даже если исчерпаны 1000 бесплатных KV-записей/день.
+const MINUTE_BUCKETS = new Map();
+const DAY_BUCKETS = new Map();
+
+function bumpMap(map, key, maxSize) {
+  if (map.size > maxSize) map.clear();
+  const next = (map.get(key) || 0) + 1;
+  map.set(key, next);
+  return next;
+}
+
 async function checkAndReserveLimits(env, request) {
-  if (!env.AI_LIMITS) return { ok: true, usedNeurons: 0 };
   const day = utcDayKey();
   const minute = utcMinuteKey();
   const ip = request.headers.get("cf-connecting-ip") || "unknown";
-  const clientHash = await hashClient(ip, day);
-  const globalKey = `daily_neurons:${day}`;
-  const minKey = `rl_min:${minute}:${clientHash}`;
-  const dayKey = `rl_day:${day}:${clientHash}`;
-  const [globalRaw, minRaw, dayRaw] = await Promise.all([
-    env.AI_LIMITS.get(globalKey), env.AI_LIMITS.get(minKey), env.AI_LIMITS.get(dayKey),
+  const rawDeviceId = (request.headers.get("x-device-id") || "").trim().toLowerCase();
+  const validDeviceId = /^[a-f0-9]{16,64}$/.test(rawDeviceId) ? rawDeviceId : "";
+  const [ipHash, devHash] = await Promise.all([
+    hashClient(ip, day),
+    validDeviceId ? hashClient(`dev:${validDeviceId}`, day) : Promise.resolve(""),
   ]);
-  const hasExternalPool = Boolean(env.GROQ_API_KEY || env.CEREBRAS_API_KEY || env.MISTRAL_API_KEY || env.GEMINI_API_KEY);
+  // При наличии X-Device-Id привязываем квоту к устройству (смена VPN не сбрасывает лимит);
+  // для старых версий APK используем хэш IP. Один ключ = 1 KV put вместо 6!
+  const clientId = devHash ? `d_${devHash}` : ipHash;
+  const minMemKey = `${minute}:${clientId}`;
+  const dayMemKey = `${day}:${clientId}`;
+  const minCount = MINUTE_BUCKETS.get(minMemKey) || 0;
+  if (minCount >= PER_CLIENT_MINUTE_LIMIT) {
+    return { ok: false, status: 429, code: "rate_limited_minute", message_ru: "Слишком много запросов подряд. Подождите несколько секунд.", message_en: "Too many requests in a row. Please wait a few seconds.", usedNeurons: 0 };
+  }
+
+  const globalKey = `daily_neurons:${day}`;
+  const dayKey = `rl_day:${day}:${clientId}`;
+  let globalRaw = null;
+  let dayRaw = null;
+  if (env.AI_LIMITS) {
+    try {
+      [globalRaw, dayRaw] = await Promise.all([
+        env.AI_LIMITS.get(globalKey),
+        env.AI_LIMITS.get(dayKey),
+      ]);
+    } catch {
+      // Если KV временно недоступен — не ломаем ИИ, опираемся на локальные счётчики
+    }
+  }
+  const hasExternalPool = Boolean(
+    env.GROQ_API_KEY ||
+    env.CEREBRAS_API_KEY ||
+    env.SAMBANOVA_API_KEY ||
+    env.OPENROUTER_API_KEY ||
+    env.MISTRAL_API_KEY ||
+    env.GEMINI_API_KEY
+  );
   const usedNeurons = parseInt(globalRaw || "0", 10) || 0;
   if (!hasExternalPool && usedNeurons >= DAILY_NEURON_CAP) {
     return {
@@ -236,25 +277,33 @@ async function checkAndReserveLimits(env, request) {
       usedNeurons,
     };
   }
-  const minCount = parseInt(minRaw || "0", 10) || 0;
-  if (minCount >= PER_CLIENT_MINUTE_LIMIT) {
-    return { ok: false, status: 429, code: "rate_limited_minute", message_ru: "Слишком много запросов подряд. Подождите несколько секунд.", message_en: "Too many requests in a row. Please wait a few seconds.", usedNeurons };
-  }
-  const dayCount = parseInt(dayRaw || "0", 10) || 0;
+  const kvDayCount = parseInt(dayRaw || "0", 10) || 0;
+  const memDayCount = DAY_BUCKETS.get(dayMemKey) || 0;
+  const dayCount = Math.max(kvDayCount, memDayCount);
   if (dayCount >= PER_CLIENT_DAY_LIMIT) {
-    return { ok: false, status: 429, code: "rate_limited_day", message_ru: "Достигнут персональный дневной лимит (150 запросов). Можно подключить свой API-ключ в Настройках → Kumo или подождать до 03:00 МСК.", message_en: "Personal daily limit reached (150 requests). Resets at 00:00 UTC or add your own API key.", usedNeurons };
+    return { ok: false, status: 429, code: "rate_limited_day", message_ru: `Достигнут персональный дневной лимит (${PER_CLIENT_DAY_LIMIT} запросов). Он обновится в 03:00 МСК, либо можно подключить свой API-ключ в Настройках → Kumo.`, message_en: `Personal daily limit reached (${PER_CLIENT_DAY_LIMIT} requests). Resets at 00:00 UTC or add your own API key.`, usedNeurons };
   }
-  return { ok: true, usedNeurons, globalKey, minKey, dayKey, minCount, dayCount };
+  return { ok: true, usedNeurons, globalKey, dayKey, minMemKey, dayMemKey, dayCount };
 }
 
 async function recordUsage(env, limitState, neuronsSpent) {
-  if (!env.AI_LIMITS || !limitState.globalKey) return;
-  const freshGlobal = parseInt((await env.AI_LIMITS.get(limitState.globalKey)) || "0", 10) || 0;
-  await Promise.all([
-    env.AI_LIMITS.put(limitState.globalKey, String(freshGlobal + neuronsSpent), { expirationTtl: 172800 }),
-    env.AI_LIMITS.put(limitState.minKey, String(limitState.minCount + 1), { expirationTtl: 120 }),
-    env.AI_LIMITS.put(limitState.dayKey, String(limitState.dayCount + 1), { expirationTtl: 90000 }),
-  ]);
+  if (!limitState || !limitState.dayKey) return;
+  bumpMap(MINUTE_BUCKETS, limitState.minMemKey, 2000);
+  const nextDay = Math.max(limitState.dayCount + 1, bumpMap(DAY_BUCKETS, limitState.dayMemKey, 5000));
+  if (!env.AI_LIMITS) return;
+  try {
+    const writes = [
+      env.AI_LIMITS.put(limitState.dayKey, String(nextDay), { expirationTtl: 90000 }),
+    ];
+    // Записываем daily_neurons ТОЛЬКО когда реально тратились нейроны Workers AI
+    if (neuronsSpent > 0) {
+      const freshGlobal = parseInt((await env.AI_LIMITS.get(limitState.globalKey)) || "0", 10) || 0;
+      writes.push(env.AI_LIMITS.put(limitState.globalKey, String(freshGlobal + neuronsSpent), { expirationTtl: 172800 }));
+    }
+    await Promise.all(writes);
+  } catch {
+    // Превышение дневного лимита записей бесплатного KV (1000 put/день) никогда не должно ломать ответ ИИ!
+  }
 }
 
 function cleanUserText(str) {
@@ -387,37 +436,75 @@ class MoodStreamParser {
   }
 }
 
+/**
+ * Определяет, является ли запрос простым (приветствие, запуск приложения, фонарик, громкость,
+ * одиночная настройка, короткий факт) или сложным (объяснение, креатив, многошаговая команда).
+ * Простые запросы идут сразу на быструю модель с квотой 14 400 RPD, экономя тяжёлые модели.
+ */
+function isSimpleRequest(messages) {
+  const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content?.trim() || "";
+  if (!lastUser) return true;
+  if (lastUser.length > 85) return false;
+  const lower = lastUser.toLowerCase();
+  const wordCount = lower.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 11) return false;
+  if (/(объясн|почему|зачем|напиши|придума|сравни|сочини|расскаж|перевед|анализ|код|программ|рецепт|совет|помог|вкус|красив|удиви|оформ|передел|стил|дизайн|explain|why|write|compare|code|story|translate|curat|aesthet)/.test(lower)) {
+    return false;
+  }
+  // Несколько команд в одной фразе («поставь тёмную тему и круглые иконки») — лучше отдать умной модели
+  if ((/\s+и\s+/.test(lower) || /,\s*\S/.test(lower)) && lastUser.length > 32) {
+    return false;
+  }
+  return true;
+}
+
 async function runExternalOpenAiPool(env, messages, selectedTools) {
-  const pool = [];
+  const simple = isSimpleRequest(messages);
+  const fastTier = [];
+  const smartTier = [];
+
   if (env.GROQ_API_KEY) {
-    pool.push(
+    fastTier.push({ id: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: env.GROQ_API_KEY, model: "llama-3.1-8b-instant" });
+    smartTier.push(
       { id: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: env.GROQ_API_KEY, model: "qwen/qwen3.8-27b" },
       { id: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: env.GROQ_API_KEY, model: "openai/gpt-oss-20b", reasoningEffort: "low" },
       { id: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: env.GROQ_API_KEY, model: "openai/gpt-oss-120b", reasoningEffort: "low" },
     );
   }
+  if (env.GEMINI_API_KEY) {
+    fastTier.push({ id: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key: env.GEMINI_API_KEY, model: "gemini-3.5-flash-lite" });
+    smartTier.push({ id: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key: env.GEMINI_API_KEY, model: "gemini-3.5-flash" });
+  }
+  if (env.SAMBANOVA_API_KEY) {
+    fastTier.push({ id: "sambanova", url: "https://api.sambanova.ai/v1/chat/completions", key: env.SAMBANOVA_API_KEY, model: "Meta-Llama-3.1-8B-Instruct" });
+    smartTier.push({ id: "sambanova", url: "https://api.sambanova.ai/v1/chat/completions", key: env.SAMBANOVA_API_KEY, model: "Meta-Llama-3.3-70B-Instruct" });
+  }
   if (env.CEREBRAS_API_KEY) {
-    pool.push({
+    smartTier.push({
       id: "cerebras",
       url: "https://api.cerebras.ai/v1/chat/completions",
       key: env.CEREBRAS_API_KEY,
       model: "llama-3.3-70b",
     });
   }
-  if (env.GEMINI_API_KEY) {
-    pool.push(
-      { id: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key: env.GEMINI_API_KEY, model: "gemini-3.5-flash-lite" },
-      { id: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key: env.GEMINI_API_KEY, model: "gemini-3.5-flash" },
-    );
-  }
   if (env.MISTRAL_API_KEY) {
-    pool.push({
+    smartTier.push({
       id: "mistral",
       url: "https://api.mistral.ai/v1/chat/completions",
       key: env.MISTRAL_API_KEY,
       model: "mistral-small-latest",
     });
   }
+  if (env.OPENROUTER_API_KEY) {
+    const orHeaders = {
+      "http-referer": "https://github.com/kotlalipopus/expressive-launcher",
+      "x-title": "Expressive Launcher Kumo",
+    };
+    fastTier.push({ id: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", key: env.OPENROUTER_API_KEY, model: "openrouter/free", headers: orHeaders });
+    smartTier.push({ id: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", key: env.OPENROUTER_API_KEY, model: "openrouter/free", headers: orHeaders });
+  }
+
+  const pool = simple ? [...fastTier, ...smartTier] : [...smartTier, ...fastTier];
   if (pool.length === 0) return null;
 
   const useTools = Array.isArray(selectedTools) && selectedTools.length > 0;
@@ -441,6 +528,7 @@ async function runExternalOpenAiPool(env, messages, selectedTools) {
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${p.key}`,
+          ...(p.headers || {}),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(9000),
@@ -535,7 +623,7 @@ async function handleChat(request, env, ctx) {
   }
   if (quotaExhausted) {
     if (env.AI_LIMITS && limitState.globalKey) {
-      ctx.waitUntil(env.AI_LIMITS.put(limitState.globalKey, String(DAILY_NEURON_CAP), { expirationTtl: 172800 }));
+      ctx.waitUntil(env.AI_LIMITS.put(limitState.globalKey, String(DAILY_NEURON_CAP), { expirationTtl: 172800 }).catch(() => {}));
     }
     return jsonResponse({
       error: "daily_limit_reached",
@@ -626,26 +714,34 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type, x-app-client, x-app-version" } });
+      return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type, x-app-client, x-app-version, x-device-id" } });
     }
     if (url.pathname === "/health" && request.method === "GET") {
       const day = utcDayKey();
-      const used = env.AI_LIMITS ? parseInt((await env.AI_LIMITS.get(`daily_neurons:${day}`)) || "0", 10) || 0 : 0;
+      const [usedRaw, reqRaw] = env.AI_LIMITS
+        ? await Promise.all([env.AI_LIMITS.get(`daily_neurons:${day}`), env.AI_LIMITS.get(`daily_requests:${day}`)])
+        : [null, null];
+      const used = parseInt(usedRaw || "0", 10) || 0;
+      const requestsToday = parseInt(reqRaw || "0", 10) || 0;
       const providers = [
         ...(env.GROQ_API_KEY ? ["groq"] : []),
+        ...(env.SAMBANOVA_API_KEY ? ["sambanova"] : []),
         ...(env.CEREBRAS_API_KEY ? ["cerebras"] : []),
         ...(env.MISTRAL_API_KEY ? ["mistral"] : []),
         ...(env.GEMINI_API_KEY ? ["gemini"] : []),
+        ...(env.OPENROUTER_API_KEY ? ["openrouter"] : []),
         "cloudflare-workers-ai",
       ];
       const models = [
-        ...(env.GROQ_API_KEY ? ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"] : []),
+        ...(env.GROQ_API_KEY ? ["groq/llama-3.1-8b-instant", "groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"] : []),
+        ...(env.SAMBANOVA_API_KEY ? ["sambanova/Meta-Llama-3.1-8B-Instruct", "sambanova/Meta-Llama-3.3-70B-Instruct"] : []),
         ...(env.CEREBRAS_API_KEY ? ["cerebras/llama-3.3-70b"] : []),
         ...(env.GEMINI_API_KEY ? ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.5-flash"] : []),
+        ...(env.OPENROUTER_API_KEY ? ["openrouter/free"] : []),
         TOOL_MODEL,
         ...FALLBACK_MODELS.filter((m) => m !== TOOL_MODEL),
       ];
-      return jsonResponse({ ok: true, service: "expressive-ai", assistant: "Kumo", tools: LAUNCHER_TOOLS.length, providers, models, tool_model: TOOL_MODEL, chat_model: CHAT_MODEL, daily_cap_neurons: DAILY_NEURON_CAP, remaining_neurons: Math.max(0, DAILY_NEURON_CAP - used) });
+      return jsonResponse({ ok: true, service: "expressive-ai", assistant: "Kumo", tools: LAUNCHER_TOOLS.length, providers, models, tool_model: TOOL_MODEL, chat_model: CHAT_MODEL, daily_cap_neurons: DAILY_NEURON_CAP, remaining_neurons: Math.max(0, DAILY_NEURON_CAP - used), requests_today: requestsToday });
     }
     if (url.pathname === "/v1/chat" && request.method === "POST") {
       return handleChat(request, env, ctx);

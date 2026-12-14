@@ -661,6 +661,13 @@
     <string name="home_anim_zoom">Vergrößern</string>
     <string name="home_anim_cascade">Kaskade</string>
     <string name="home_anim_fade">Überblenden</string>
+    <string name="unlock_ripple_anim">Wellenanimation</string>
+    <string name="unlock_ripple_hint">Richtung der leuchtenden Funkelwelle beim Entsperren (tippen für Vorschau)</string>
+    <string name="unlock_ripple_bottom">Von unten</string>
+    <string name="unlock_ripple_fingerprint">Fingerabdruckbereich</string>
+    <string name="unlock_ripple_center">Aus der Mitte</string>
+    <string name="unlock_ripple_speed">Wellengeschwindigkeit</string>
+    <string name="unlock_ripple_intensity">Wellenintensität</string>
     <string name="home_menu_style">Startbildschirmmenü</string>
     <string name="home_menu_style_hint">Große Tasten oder kompaktes Menü mit Hintergrundauswahl wie bei Lawnchair</string>
     <string name="home_menu_expressive">Große Tasten</string>

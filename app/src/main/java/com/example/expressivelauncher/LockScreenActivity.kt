@@ -66,9 +66,8 @@ internal class LockScreenActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
         }
         val preparing = intent.getBooleanExtra(EXTRA_PREPARE, false)
-        val interactive = getSystemService(PowerManager::class.java).isInteractive
         if (!canShow(this, store.state.value.lockScreen) || !keyguard.isKeyguardLocked ||
-            (!interactive && !(preparing && displayHasSettled(this)))
+            (preparing && !displayHasSettled(this) && !getSystemService(PowerManager::class.java).isInteractive)
         ) {
             finishAndRemoveTask()
             return
@@ -165,7 +164,10 @@ internal class LockScreenActivity : ComponentActivity() {
             if (context.getSystemService(PowerManager::class.java).isInteractive) return false
             val state = context.getSystemService(DisplayManager::class.java)
                 .getDisplay(Display.DEFAULT_DISPLAY)?.state
-            return state == Display.STATE_OFF || state == Display.STATE_DOZE_SUSPEND
+            return state == Display.STATE_OFF ||
+                state == Display.STATE_DOZE ||
+                state == Display.STATE_DOZE_SUSPEND ||
+                state == Display.STATE_ON_SUSPEND
         }
 
         @Volatile

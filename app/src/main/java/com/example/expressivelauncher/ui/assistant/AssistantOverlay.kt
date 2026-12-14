@@ -198,7 +198,7 @@ internal fun AssistantDockBadge(
     val spec = LocalThemeSpec.current
     val cs = MaterialTheme.colorScheme
     val ac = accentColors()
-    val hiddenAlpha by animateFloatAsState(
+    val hiddenAlpha = animateFloatAsState(
         targetValue = if (controller.open) 0f else 1f,
         animationSpec = tween(140),
         label = "aiBadgeAlpha",
@@ -227,8 +227,9 @@ internal fun AssistantDockBadge(
         .size(outerSize)
         .onGloballyPositioned { onPositioned(it.boundsInRoot()) }
         .graphicsLayer {
-            alpha = hiddenAlpha
-            val s = 0.80f + 0.20f * hiddenAlpha
+            val a = hiddenAlpha.value
+            alpha = a
+            val s = 0.80f + 0.20f * a
             scaleX = s
             scaleY = s
         }
@@ -308,9 +309,10 @@ internal fun AssistantDockBadge(
 @Composable
 internal fun AssistantOverlay(
     controller: AssistantController,
-    badgeBounds: Rect,
+    badgeBoundsProvider: () -> Rect,
     dockTopPx: Float,
     modifier: Modifier = Modifier,
+    onFullyClosed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -345,6 +347,7 @@ internal fun AssistantOverlay(
             visibleInTree = false
             chatInTree = false
             expandProgress.snapTo(0f)
+            onFullyClosed()
         }
     }
 
@@ -509,6 +512,7 @@ internal fun AssistantOverlay(
         val screenHpx = with(density) { maxH.toPx() }
         val heroSizeDp = 106.dp
         val heroSizePx = with(density) { heroSizeDp.toPx() }
+        val badgeBounds = badgeBoundsProvider()
         val badgeSizePx = if (badgeBounds.width > 4f) badgeBounds.width else with(density) { 34.dp.toPx() }
 
         val inputBarHeightPx = with(density) { barHeightDp.toPx() }
@@ -783,7 +787,16 @@ private fun EdgeAuraOverlay(
             setShaderColor4(agslShader, "uC2", themePalette[2])
             setShaderColor4(agslShader, "uC3", themePalette[3])
             agslPaint.shader = agslShader
-            drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, agslPaint)
+            // Рисуем только 4 полосы вдоль краёв экрана — 0 лишних пикселей в центре (~4x меньше нагрузки на GPU)!
+            val strip = (spreadPx * 4.6f).coerceAtLeast(rimPx * 2.2f)
+                .coerceAtMost(minOf(size.width, size.height) * 0.5f)
+            val nc = drawContext.canvas.nativeCanvas
+            nc.drawRect(0f, 0f, size.width, strip, agslPaint)
+            nc.drawRect(0f, size.height - strip, size.width, size.height, agslPaint)
+            if (size.height > strip * 2f) {
+                nc.drawRect(0f, strip, strip, size.height - strip, agslPaint)
+                nc.drawRect(size.width - strip, strip, size.width, size.height - strip, agslPaint)
+            }
         } else {
             // Мягкий градиентный фолбэк для Android < 13
             val edge = (44f + listenP * 16f + voiceLvl * 26f).dp.toPx()
@@ -809,10 +822,14 @@ private fun Modifier.navigationBarsPaddingSafe(): Modifier =
 @Composable
 private fun Modifier.frostedAiBackdrop(alpha: Float = 0.96f): Modifier {
     val backdrop = LocalBackdrop.current ?: return this
-    var winOrigin by remember { mutableStateOf(Offset.Zero) }
+    val winOriginRef = remember {
+        object {
+            var value = Offset.Zero
+        }
+    }
     return this
         .onGloballyPositioned { coords ->
-            winOrigin = coords.localToWindow(Offset.Zero)
+            winOriginRef.value = coords.localToWindow(Offset.Zero)
         }
         .drawBehind {
             val bmp = backdrop.blurredSnapshot ?: return@drawBehind
@@ -820,6 +837,7 @@ private fun Modifier.frostedAiBackdrop(alpha: Float = 0.96f): Modifier {
             val fullW = snap?.width?.toFloat() ?: (bmp.width * 5f)
             val fullH = snap?.height?.toFloat() ?: (bmp.height * 5f)
             if (fullW <= 1f || fullH <= 1f || size.width <= 1f || size.height <= 1f) return@drawBehind
+            val winOrigin = winOriginRef.value
             val relX = (winOrigin.x - backdrop.origin.x).coerceIn(0f, fullW)
             val relY = (winOrigin.y - backdrop.origin.y).coerceIn(0f, fullH)
             val sx = bmp.width / fullW

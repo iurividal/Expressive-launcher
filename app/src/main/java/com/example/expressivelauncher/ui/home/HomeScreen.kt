@@ -250,11 +250,16 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
     val runWave = remember(wakeCount) {
         val style = settings.homeOpenAnim
         val on = style != com.example.expressivelauncher.data.HomeOpenAnim.OFF && !fx.lite && !portal.active
-        if (on) wave.arm(style)
+        if (on) wave.arm(style, settings.unlockRippleOrigin, settings.unlockRippleSpeed, settings.unlockRippleIntensity)
         on
     }
     LaunchedEffect(wakeCount) {
         if (!runWave) return@LaunchedEffect
+        if (wave.style == com.example.expressivelauncher.data.HomeOpenAnim.PIXEL) {
+            // Даём системному переходу экрана блокировки освободить окно, чтобы волна стартовала уже на виду
+            androidx.compose.runtime.withFrameNanos { }
+            delay(50)
+        }
         val dur = (wave.durationMs() / fx.speed).toInt().coerceAtLeast(120)
         androidx.compose.animation.core.animate(0f, 1f, animationSpec = androidx.compose.animation.core.tween(dur, easing = androidx.compose.animation.core.LinearEasing)) { v, _ -> wave.time = v }
     }
@@ -273,7 +278,12 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
     /** Виджет, вокруг которого показана рамка изменения размера. */
     var resizeId by remember { mutableStateOf<String?>(null) }
     var searchRequest by remember { mutableIntStateOf(0) }
-    var aiBadgeBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    val aiBadgeBoundsRef = remember {
+        object {
+            var rect = androidx.compose.ui.geometry.Rect.Zero
+        }
+    }
+    var aiOverlayMounted by remember { mutableStateOf(false) }
     val aiHost = remember {
         object : com.example.expressivelauncher.ai.AiHostBridge {
             var pageProvider: () -> Int = { 0 }
@@ -452,7 +462,13 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
         // иначе при закрытии карточка на секунду сжималась в значок 1×1
         val homeItem = (source as? LaunchSource.Home)?.let { s -> geometry.items.firstOrNull { it.id == s.itemId } }
         val tileApp = homeItem?.type == ItemType.APP && (homeItem.w > 1 || homeItem.h > 1)
-        val fallback = bounds ?: androidx.compose.ui.geometry.Rect(
+        val validBounds = bounds?.takeIf { r ->
+            r.left.isFinite() && r.top.isFinite() && r.right.isFinite() && r.bottom.isFinite() &&
+                r.width >= 4f && r.height >= 4f &&
+                (w <= 0 || (r.right > 0f && r.left < w)) &&
+                (h <= 0 || (r.bottom > 0f && r.top < h))
+        }
+        val fallback = validBounds ?: androidx.compose.ui.geometry.Rect(
             androidx.compose.ui.geometry.Offset(w / 2f, h * 0.8f), sizePx / 2f,
         )
         val from = if (tileApp && homeItem != null) homeLaunchBounds(homeItem, geometry, density, settings) else fallback
@@ -493,15 +509,51 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             tileColor = look?.tileBackground,
         )
     }
-    // Сворачивание окна и скрытие портала привязаны к жизненному циклу синхронно через хуки:
-    // без дублирующего LaunchedEffect(resumeSignal), который мог сработать на следующем кадре после
-    // быстрого повторного открытия приложения и свернуть только что запущенное окно!
+    // Сворачивание окна, скрытие портала и кнопка «Домой» привязаны к жизненному циклу синхронно через хуки:
+    // без запаздывающих LaunchedEffect, которые могли сработать уже после быстрого повторного открытия приложения или шторки!
+    val liveSpatial by rememberUpdatedState(spatial)
+    val pendingHomeClose = remember { booleanArrayOf(false) }
     DisposableEffect(actions, portal) {
-        actions.resumeHook = { portal.onResumed(actions.pauseCount) }
-        actions.hiddenHook = { portal.onHidden() }
+        actions.resumeHook = {
+            val fromHome = pendingHomeClose[0]
+            pendingHomeClose[0] = false
+            portal.onResumed(actions.pauseCount, keepFree = !fromHome)
+            drawer.settleIfInterrupted(liveSpatial)
+        }
+        actions.hiddenHook = {
+            portal.onHidden()
+            drawer.settleIfInterrupted(liveSpatial)
+        }
+        actions.homePressHook = { fromForeground ->
+            val launching = portal.active
+            ai.closeAssistant()
+            menu = null; drawerMenu = null; showHomeMenu = null; showWidgets = false; openFolderId = null
+            showPlusMenu = false; editMode = false; resizeId = null
+            drawerPicked = emptySet()
+            selection.clear()
+            if (fromForeground) {
+                pendingHomeClose[0] = false
+                portal.close(keepFree = false)
+                if (drawer.progress > 0f || drawer.isDragging || drawer.isTargetOpen) {
+                    drawer.animateTo(0f, liveSpatial)
+                }
+                if (!launching && pagerState.currentPage != 0) {
+                    scope.launch { runCatching { pagerState.animateScrollToPage(0) } }
+                }
+            } else {
+                // Возврат из приложения жестом «Домой»: onNewIntent приходит ДО onResume, пока окно ещё скрыто.
+                // Не запускаем portal.close() впустую за кадром — пусть полная анимация закрытия начнётся
+                // ровно на первом видимом кадре в resumeHook! А шторку тихо закрываем сразу.
+                pendingHomeClose[0] = true
+                if (drawer.progress > 0f || drawer.isDragging || drawer.isTargetOpen) {
+                    drawer.snapClosed()
+                }
+            }
+        }
         onDispose {
             actions.resumeHook = null
             actions.hiddenHook = null
+            actions.homePressHook = null
         }
     }
     androidx.compose.runtime.SideEffect {
@@ -626,7 +678,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = settings.wallpaperDim))
                 .graphicsLayer {
-                    val progress = drawer.progress
+                    val progress = drawer.progress.coerceIn(0f, 1f)
                     scaleX = 1f - 0.06f * progress
                     scaleY = scaleX
                     alpha = (1f - progress * 1.25f).coerceIn(0f, 1f)
@@ -748,8 +800,9 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                         if (outcome == 2) {
                             // Вертикальный свайп обрабатываем сами; горизонтальный отдаём пейджеру
                             val vertical = abs(moved.y) > abs(moved.x) * 1.3f &&
-                                !onControl && target?.type != ItemType.WIDGET && !pagerState.isScrollInProgress
-                            if (!vertical) return@awaitEachGesture
+                                !onControl && target?.type != ItemType.WIDGET && !pagerState.isScrollInProgress &&
+                                portal.phase != LaunchPhase.Opening
+                            if (!vertical || liveHeight <= 1f) return@awaitEachGesture
                             val up = moved.y < 0
                             val action = if (up) liveSettings.swipeUp else liveSettings.swipeDown
                             if (action == GestureAction.NONE) return@awaitEachGesture
@@ -759,30 +812,39 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                             tracker.addPosition(p1Time, p1Pos)
                             var lastY = down.position.y + moved.y
                             var totalY = moved.y
-                            if (follow) drawer.dragBy(-moved.y / (liveHeight * 0.8f))
                             var velocity = 0f
-                            // Палец мог уже оторваться в первой фазе (события пришли пачкой) — тогда ждать больше нечего
-                            if (!released) {
-                                while (true) {
-                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                    val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                    tracker.addPosition(c.uptimeMillis, c.position)
-                                    // смещение до точки отрыва тоже считаем: при редких событиях это большая часть жеста
-                                    val dy = c.position.y - lastY
-                                    lastY = c.position.y
-                                    totalY += dy
-                                    if (follow) drawer.dragBy(-dy / (liveHeight * 0.8f))
-                                    if (!c.pressed) break
-                                    c.consume()
+                            var settled = false
+                            try {
+                                if (follow) drawer.dragBy(-moved.y / (liveHeight * 0.8f))
+                                // Палец мог уже оторваться в первой фазе (события пришли пачкой) — тогда ждать больше нечего
+                                if (!released) {
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                        val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        tracker.addPosition(c.uptimeMillis, c.position)
+                                        // смещение до точки отрыва тоже считаем: при редких событиях это большая часть жеста
+                                        val dy = c.position.y - lastY
+                                        lastY = c.position.y
+                                        totalY += dy
+                                        if (follow) drawer.dragBy(-dy / (liveHeight * 0.8f))
+                                        if (!c.pressed) break
+                                        c.consume()
+                                    }
+                                    velocity = -tracker.calculateVelocity().y / liveHeight
+                                } else if (follow) {
+                                    velocity = if (up) 3f else -3f
                                 }
-                                velocity = -tracker.calculateVelocity().y / liveHeight
-                            } else if (follow) {
-                                velocity = if (up) 3f else -3f
-                            }
-                            if (follow) {
-                                drawer.settle(velocity, spatial, openThreshold = 0.3f)
-                            } else if (abs(totalY) > slop * 4 && (totalY < 0) == up) {
-                                actions.perform(action, { openDrawer() }, { openDrawer(true) }, ::openKumo)
+                                if (follow) {
+                                    settled = true
+                                    drawer.settle(velocity, liveSpatial, openThreshold = 0.3f)
+                                } else if (abs(totalY) > slop * 4 && (totalY < 0) == up) {
+                                    actions.perform(action, { openDrawer() }, { openDrawer(true) }, ::openKumo)
+                                }
+                            } finally {
+                                // Если жест прервался (запуск приложения, потеря фокуса, смена темы), доводим шторку до края
+                                if (follow && !settled) {
+                                    drawer.settle(velocity, liveSpatial, openThreshold = 0.3f)
+                                }
                             }
                             return@awaitEachGesture
                         }
@@ -1020,7 +1082,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                                         animateIdle = aiIdleOk,
                                         badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.INDICATOR,
                                         onPositioned = {
-                                            aiBadgeBounds = it
+                                            aiBadgeBoundsRef.rect = it
                                             geometry.controls["ai_badge"] = it
                                         },
                                         onClick = ::openKumo,
@@ -1059,7 +1121,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                                     animateIdle = aiIdleOk,
                                     badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.SEARCH_BAR,
                                     onPositioned = {
-                                        aiBadgeBounds = it
+                                        aiBadgeBoundsRef.rect = it
                                         geometry.controls["ai_badge"] = it
                                     },
                                     onClick = ::openKumo,
@@ -1075,7 +1137,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                                     animateIdle = aiIdleOk,
                                     badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.INDICATOR,
                                     onPositioned = {
-                                        aiBadgeBounds = it
+                                        aiBadgeBoundsRef.rect = it
                                         geometry.controls["ai_badge"] = it
                                     },
                                     onClick = ::openKumo,
@@ -1289,6 +1351,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
         // завершала активность, и лаунчер на мгновение закрывался (или падал, если он не был домашним)
         BackHandler {
             when {
+                portal.phase == LaunchPhase.Opening || portal.phase == LaunchPhase.Open -> portal.close(keepFree = true)
                 AppCustomize.app != null -> AppCustomize.app = null
                 showWallpaperSheet -> showWallpaperSheet = false
                 showPlusMenu -> showPlusMenu = false
@@ -1341,7 +1404,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
         }
         // Шторку закрыли: отметки не должны дожидаться следующего открытия
         LaunchedEffect(Unit) {
-            snapshotFlow { drawer.progress <= 0.001f }.collect { closed ->
+            snapshotFlow { drawer.progress <= 0.001f }.distinctUntilChanged().collect { closed ->
                 if (closed) {
                     drawerPicked = emptySet()
                     searchRequest = 0
@@ -1363,9 +1426,8 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                     ((showHomeMenu != null && !compactHome) || AppCustomize.app != null)
                 val sheets = !glassTheme && (showWidgets || (themeSpec.accentChrome && showWallpaperSheet))
                 if (!s.blurBackground || s.blurStrength <= 0f) 0
-                else if (ai.open && !ai.chatExpanded) (4f * s.blurStrength).roundToInt()
                 else if (under > 0.06f || sheets || menus) (40f * s.blurStrength).roundToInt() else 0
-            }.collect { step ->
+            }.distinctUntilChanged().collect { step ->
                 actions.setBlur(step)
             }
         }
@@ -1516,7 +1578,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
         }
         LaunchedEffect(settings.aiButtonPlacement) {
             if (settings.aiButtonPlacement == com.example.expressivelauncher.data.AiButtonPlacement.HIDDEN) {
-                aiBadgeBounds = androidx.compose.ui.geometry.Rect.Zero
+                aiBadgeBoundsRef.rect = androidx.compose.ui.geometry.Rect.Zero
                 geometry.controls.remove("ai_badge")
             }
         }
@@ -1550,7 +1612,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                     animateIdle = showDesktopPlugin,
                     badgeStyle = com.example.expressivelauncher.ui.assistant.AiBadgeStyle.FLOATING,
                     onPositioned = {
-                        aiBadgeBounds = it
+                        aiBadgeBoundsRef.rect = it
                         geometry.controls["ai_badge"] = it
                     },
                     onClick = ::openKumo,
@@ -1571,12 +1633,16 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
                 homeBackdrop.captureFresh()
             }
         }
-        if (settings.aiAssistantEnabled) {
+        LaunchedEffect(ai.open) {
+            if (ai.open) aiOverlayMounted = true
+        }
+        if (settings.aiAssistantEnabled && (ai.open || aiOverlayMounted)) {
             CompositionLocalProvider(LocalBackdrop provides homeBackdrop) {
                 com.example.expressivelauncher.ui.assistant.AssistantOverlay(
                     controller = ai,
-                    badgeBounds = aiBadgeBounds,
+                    badgeBoundsProvider = { aiBadgeBoundsRef.rect },
                     dockTopPx = geometry.dock.top,
+                    onFullyClosed = { aiOverlayMounted = false },
                 )
             }
         }
@@ -1585,26 +1651,6 @@ fun HomeScreen(vm: LauncherViewModel, actions: HomeActions, showDesktopPlugin: B
             modifier = Modifier.fillMaxSize(),
         )
         LaunchPortalHost(portal)
-
-        // Кнопка «Домой»
-        val homePress = actions.homePressSignal
-        LaunchedEffect(homePress) {
-            if (homePress > 0) {
-                // Вернулись из приложения (или нажали «Домой», пока оно ещё не показалось): окно сворачивается
-                // в значок сразу, не дожидаясь, пока система вернёт лаунчеру фокус, — иначе между ними заметная пауза.
-                // Меню приложений сейчас закроется, поэтому окно из него уходит в центр, а не в исчезающий список
-                val launching = portal.active
-                portal.close(keepFree = false)
-                ai.closeAssistant()
-                menu = null; drawerMenu = null; showHomeMenu = null; showWidgets = false; openFolderId = null
-                showPlusMenu = false; editMode = false; resizeId = null
-                drawerPicked = emptySet()
-                selection.clear()
-                drawer.animateTo(0f, spatial)
-                // Пока окно летит в значок, страницу не листаем: значок должен остаться на месте
-                if (actions.homeFromForeground && !launching) pagerState.animateScrollToPage(0)
-            }
-        }
     }
 }
 

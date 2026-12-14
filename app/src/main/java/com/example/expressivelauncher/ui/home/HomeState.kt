@@ -1,7 +1,7 @@
 package com.example.expressivelauncher.ui.home
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.animate
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -12,6 +12,7 @@ import androidx.compose.ui.geometry.Rect
 import com.example.expressivelauncher.data.AppInfo
 import com.example.expressivelauncher.data.GestureAction
 import com.example.expressivelauncher.data.HomeItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -20,15 +21,29 @@ import kotlin.math.abs
 /** Прогресс шторки приложений: 0 — закрыта, 1 — открыта. Чтение в graphicsLayer не вызывает рекомпозиций. */
 @Stable
 class DrawerState(private val scope: CoroutineScope) {
+    private val anim = Animatable(0f).apply { updateBounds(0f, 1f) }
     var progress by mutableFloatStateOf(0f)
+        private set
+    var targetProgress by mutableFloatStateOf(0f)
+        private set
+    var isDragging by mutableStateOf(false)
+        private set
+    var isAnimating by mutableStateOf(false)
         private set
     private var job: Job? = null
 
     val isOpen: Boolean get() = progress > 0.5f
+    val isTargetOpen: Boolean get() = targetProgress > 0.5f
 
     fun dragBy(delta: Float) {
+        if (!delta.isFinite()) return
         job?.cancel()
-        progress = (progress + delta).coerceIn(0f, 1f)
+        job = null
+        isAnimating = false
+        isDragging = true
+        val next = (progress + delta).coerceIn(0f, 1f)
+        progress = next
+        targetProgress = next
     }
 
     /**
@@ -36,17 +51,60 @@ class DrawerState(private val scope: CoroutineScope) {
      * Если жест медленный, шторка открывается при прогрессе не меньше [openThreshold].
      */
     fun settle(velocity: Float, spec: AnimationSpec<Float>, openThreshold: Float = 0.5f) {
+        val v = if (velocity.isFinite()) velocity.coerceIn(-4.5f, 4.5f) else 0f
+        isDragging = false
         val open = when {
-            abs(velocity) > 1.5f -> velocity > 0
+            abs(v) > 1.5f -> v > 0f
             else -> progress >= openThreshold
         }
-        animateTo(if (open) 1f else 0f, spec, velocity)
+        animateTo(if (open) 1f else 0f, spec, v)
+    }
+
+    /** Доводит шторку до края, если жест прервался из-за запуска приложения или смены фокуса. */
+    fun settleIfInterrupted(spec: AnimationSpec<Float>) {
+        if (isDragging || (!isAnimating && progress > 0.001f && progress < 0.999f)) {
+            settle(0f, spec, openThreshold = 0.5f)
+        }
+    }
+
+    fun snapClosed() {
+        job?.cancel()
+        job = null
+        isDragging = false
+        isAnimating = false
+        progress = 0f
+        targetProgress = 0f
+        scope.launch { runCatching { anim.snapTo(0f) } }
     }
 
     fun animateTo(target: Float, spec: AnimationSpec<Float>, velocity: Float = 0f) {
+        val clampedTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val safeVelocity = if (velocity.isFinite()) velocity.coerceIn(-4.5f, 4.5f) else 0f
+        val start = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+        isDragging = false
+        targetProgress = clampedTarget
         job?.cancel()
+        if (abs(start - clampedTarget) < 0.0005f && abs(safeVelocity) < 0.05f) {
+            progress = clampedTarget
+            isAnimating = false
+            job = null
+            return
+        }
+        isAnimating = true
         job = scope.launch {
-            animate(progress, target, velocity, spec) { v, _ -> progress = v }
+            try {
+                anim.snapTo(start)
+                anim.animateTo(clampedTarget, spec, initialVelocity = safeVelocity) {
+                    progress = value.coerceIn(0f, 1f)
+                }
+                progress = clampedTarget
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                progress = clampedTarget
+            } finally {
+                isAnimating = false
+            }
         }
     }
 }
@@ -136,6 +194,8 @@ interface HomeActions {
     var resumeHook: (() -> Unit)?
     /** Вызывается синхронно в onStop: иначе LaunchedEffect(hiddenSignal) успевал сработать уже ПОСЛЕ onResume и вешал portal.hidden = true. */
     var hiddenHook: (() -> Unit)?
+    /** Вызывается синхронно в onNewIntent(HOME): иначе запоздалый LaunchedEffect(homePress) мог закрыть только что открытую шторку или новый запуск. */
+    var homePressHook: ((fromForeground: Boolean) -> Unit)?
     /** Растёт после закрытия системного диалога выбора лаунчера: экраны перечитывают, стали ли мы основными. */
     val defaultHomeSignal: Int
     val isPaused: Boolean

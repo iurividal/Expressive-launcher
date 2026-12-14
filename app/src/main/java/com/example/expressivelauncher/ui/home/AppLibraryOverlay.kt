@@ -166,7 +166,7 @@ fun AppLibraryOverlay(
             if (searchFocused) focusManager.clearFocus(force = true)
             gridState.scrollToItem(0)
         } else if (focusSearchSignal > 0 || autoFocusSearch) {
-            focusRequester.requestFocus()
+            runCatching { focusRequester.requestFocus() }
         }
     }
 

@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity(), HomeActions {
     override var resumeSignal: Int by mutableIntStateOf(0)
     override var resumeHook: (() -> Unit)? = null
     override var hiddenHook: (() -> Unit)? = null
+    override var homePressHook: ((fromForeground: Boolean) -> Unit)? = null
     override var defaultHomeSignal: Int by mutableIntStateOf(0)
     override var isPaused: Boolean = false
     override var pauseCount: Int = 0
@@ -109,6 +110,7 @@ class MainActivity : ComponentActivity(), HomeActions {
     private var showLockScreen by mutableStateOf(false)
     private var systemColorsTick by mutableIntStateOf(0)
     private var pendingUnlockAnim = false
+    private var pendingUnlockAtMs = 0L
     private var firstStart = true
     private var homeWasVisible = false
     private val keyguard by lazy { getSystemService(android.app.KeyguardManager::class.java) }
@@ -124,18 +126,21 @@ class MainActivity : ComponentActivity(), HomeActions {
                     keyguardFallback = false
                     unlockingKeyguard = false
                     pendingUnlockAnim = true
+                    pendingUnlockAtMs = 0L
                     if (homeWasVisible && usesLauncherLockScreen()) sleepingLock.schedule()
                 }
                 Intent.ACTION_SCREEN_ON -> if (keyguard.isKeyguardLocked) {
                     pendingUnlockAnim = true
+                    pendingUnlockAtMs = 0L
                     prepareLockScreen()
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     val wasLock = showLockScreen
                     closeLockScreen()
                     if (!wasLock || pendingUnlockAnim) {
-                        pendingUnlockAnim = false
-                        wakeSignal++
+                        pendingUnlockAnim = true
+                        pendingUnlockAtMs = android.os.SystemClock.uptimeMillis()
+                        tryFireUnlockAnim()
                     }
                 }
             }
@@ -490,7 +495,7 @@ class MainActivity : ComponentActivity(), HomeActions {
         val lockEnabled = usesLauncherLockScreen()
         setShowWhenLocked(lockEnabled)
         // Если экран проснулся заблокированным — всегда показываем наш экран блокировки
-        if (lockEnabled && displayPower.isInteractive && keyguard.isKeyguardLocked) {
+        if (lockEnabled && keyguard.isKeyguardLocked) {
             previewLock = false
             showLockScreen = true
         }
@@ -514,16 +519,13 @@ class MainActivity : ComponentActivity(), HomeActions {
         homeWasVisible = true
         val lockEnabled = usesLauncherLockScreen()
         setShowWhenLocked(lockEnabled)
-        if (lockEnabled && displayPower.isInteractive && keyguard.isKeyguardLocked) {
+        if (lockEnabled && keyguard.isKeyguardLocked) {
             previewLock = false
             pendingUnlockAnim = true
+            pendingUnlockAtMs = 0L
             showLockScreen = true
         } else if (displayPower.isInteractive && !keyguard.isKeyguardLocked && !previewLock) {
             closeLockScreen()
-            if (pendingUnlockAnim) {
-                pendingUnlockAnim = false
-                wakeSignal++
-            }
         }
         syncSystemColors()
         // Доступ к обоям и слушателю уведомлений мог обновиться или отвязаться после переустановки
@@ -538,6 +540,7 @@ class MainActivity : ComponentActivity(), HomeActions {
             resumeHook?.invoke()
             resumeSignal++
         }
+        tryFireUnlockAnim()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -545,7 +548,25 @@ class MainActivity : ComponentActivity(), HomeActions {
         if (hasFocus) {
             if (displayPower.isInteractive && !keyguard.isKeyguardLocked && !previewLock) closeLockScreen()
             applySystemBars()
+            tryFireUnlockAnim()
         }
+    }
+
+    /**
+     * Запускает анимацию разблокировки только когда лаунчер реально виден и получил фокус окна
+     * (после ухода системного экрана блокировки), иначе большая часть волны успевала пройти за ним.
+     */
+    private fun tryFireUnlockAnim() {
+        if (!pendingUnlockAnim) return
+        if (pendingUnlockAtMs > 0L && android.os.SystemClock.uptimeMillis() - pendingUnlockAtMs > 3000L) {
+            pendingUnlockAnim = false
+            pendingUnlockAtMs = 0L
+            return
+        }
+        if (isPaused || !hasWindowFocus() || !displayPower.isInteractive || keyguard.isKeyguardLocked || showLockScreen) return
+        pendingUnlockAnim = false
+        pendingUnlockAtMs = 0L
+        wakeSignal++
     }
 
     private var lastDisplayModeId = 0
@@ -765,7 +786,9 @@ class MainActivity : ComponentActivity(), HomeActions {
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
             closeSettings()
             // Вернулись из приложения: стол остаётся на той странице, где значок, иначе анимация закрытия улетит мимо
-            homeFromForeground = !isPaused
+            val fromForeground = !isPaused
+            homeFromForeground = fromForeground
+            homePressHook?.invoke(fromForeground)
             homePressSignal++
         }
     }
@@ -967,6 +990,8 @@ class MainActivity : ComponentActivity(), HomeActions {
         applyBlur()
     }
 
+    private var lastAppliedWindowBlurPx = -1
+
     private fun applyBlur() {
         val wanted = maxOf(homeBlurDp, overlayBlurDp)
         behindBlurred = wanted > 0
@@ -975,15 +1000,18 @@ class MainActivity : ComponentActivity(), HomeActions {
         // — лишняя работа видеокарты на каждом кадре (свои обои размываются готовой копией, см. LauncherWallpaper)
         val radiusDp = if (com.example.expressivelauncher.ui.components.CustomWallpaper.active) 0 else wanted
         if (Build.VERSION.SDK_INT >= 31) {
+            val radiusPx = (radiusDp * resources.displayMetrics.density).toInt().coerceAtLeast(0)
+            if (radiusPx == lastAppliedWindowBlurPx) return
+            lastAppliedWindowBlurPx = radiusPx
             // setBackgroundBlurRadius здесь не подходит: система применяет его только к полупрозрачным окнам,
             // а лаунчер таким быть не должен. Размытие «за окном» работает и так, а плавно включает его сама система
             runCatching {
                 val params = window.attributes
-                params.blurBehindRadius = (radiusDp * resources.displayMetrics.density).toInt()
+                params.blurBehindRadius = radiusPx
                 // Полностью прозрачный слой затемнения система не рисует, а вместе с ним пропадает и размытие
                 params.dimAmount = 0.04f
                 val flags = WindowManager.LayoutParams.FLAG_BLUR_BEHIND or WindowManager.LayoutParams.FLAG_DIM_BEHIND
-                params.flags = if (radiusDp > 0) params.flags or flags else params.flags and flags.inv()
+                params.flags = if (radiusPx > 0) params.flags or flags else params.flags and flags.inv()
                 window.attributes = params
             }
         }

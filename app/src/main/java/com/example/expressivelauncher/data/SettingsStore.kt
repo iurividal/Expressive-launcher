@@ -128,6 +128,9 @@ class SettingsStore(context: Context) {
             } else {
                 if (prefs.getBoolean("wakeWave", d.wakeWave)) HomeOpenAnim.PIXEL else HomeOpenAnim.OFF
             },
+            unlockRippleOrigin = enumOf("unlockRippleOrigin", d.unlockRippleOrigin),
+            unlockRippleSpeed = prefs.getFloat("unlockRippleSpeed", d.unlockRippleSpeed).coerceIn(0.5f, 2.0f),
+            unlockRippleIntensity = prefs.getFloat("unlockRippleIntensity", d.unlockRippleIntensity).coerceIn(0.2f, 1.5f),
             homeMenuStyle = enumOf("homeMenuStyle", d.homeMenuStyle),
             showWorkTabs = prefs.getBoolean("showWorkTabs", d.showWorkTabs),
             liteOnPowerSave = prefs.getBoolean("liteOnPowerSave", d.liteOnPowerSave),
@@ -274,6 +277,9 @@ class SettingsStore(context: Context) {
             .putString("pageTransition", s.pageTransition.name)
             .putBoolean("wakeWave", s.homeOpenAnim != HomeOpenAnim.OFF)
             .putString("homeOpenAnim", s.homeOpenAnim.name)
+            .putString("unlockRippleOrigin", s.unlockRippleOrigin.name)
+            .putFloat("unlockRippleSpeed", s.unlockRippleSpeed)
+            .putFloat("unlockRippleIntensity", s.unlockRippleIntensity)
             .putString("homeMenuStyle", s.homeMenuStyle.name)
             .putBoolean("showWorkTabs", s.showWorkTabs)
             .putBoolean("liteOnPowerSave", s.liteOnPowerSave)

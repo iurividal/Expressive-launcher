@@ -2039,8 +2039,10 @@ internal class AiToolExecutor(
                 if (lvl >= 0 && sc > 0) (lvl * 100) / sc else -1
             }.getOrDefault(-1)
         val charging = bm?.isCharging ?: false
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val caps = runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            cm?.getNetworkCapabilities(cm.activeNetwork)
+        }.getOrNull()
         val network = when {
             caps == null -> "offline"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"

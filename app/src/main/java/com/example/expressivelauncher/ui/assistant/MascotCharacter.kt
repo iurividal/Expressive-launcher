@@ -232,6 +232,93 @@ private fun rememberMascotPalette(
 }
 
 /**
+ * Сверхлёгкая отрисовка компактного значка Кумо для рабочего стола:
+ * без Animatable, без LaunchedEffect и без перерисовок на каждом кадре.
+ */
+@Composable
+private fun CompactMascotCharacter(
+    size: Dp,
+    style: AiCharacterStyle,
+    drawBadgeCircle: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberMascotPalette(style, compact = true, hueShiftDeg = 0f, activity = MascotActivity.IDLE)
+    val pathCache = remember {
+        object {
+            var mainPath: Path? = null
+            var lastRadius = -1f
+            var lastCx = -1f
+            var lastCy = -1f
+            val androidPath = android.graphics.Path()
+            val matrix = Matrix()
+        }
+    }
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val minDim = minOf(w, h)
+        val cx = w / 2f
+        val cy = h / 2f
+
+        if (drawBadgeCircle) {
+            drawCircle(
+                color = palette.badgeBg,
+                radius = minDim * 0.50f,
+                center = Offset(cx, cy),
+            )
+        }
+
+        val baseRadius = minDim * (if (drawBadgeCircle) 0.40f else 0.46f)
+        if (pathCache.mainPath == null ||
+            kotlin.math.abs(baseRadius - pathCache.lastRadius) > 0.25f ||
+            cx != pathCache.lastCx ||
+            cy != pathCache.lastCy
+        ) {
+            pathCache.lastRadius = baseRadius
+            pathCache.lastCx = cx
+            pathCache.lastCy = cy
+            pathCache.matrix.reset()
+            pathCache.matrix.translate(cx - baseRadius, cy - baseRadius)
+            pathCache.matrix.scale(baseRadius * 2f, baseRadius * 2f)
+            pathCache.androidPath.reset()
+            MascotShapes.star11.toPath(pathCache.androidPath)
+            pathCache.mainPath = android.graphics.Path(pathCache.androidPath).asComposePath().apply {
+                transform(pathCache.matrix)
+            }
+        }
+        val mainPath = pathCache.mainPath ?: return@Canvas
+        val bodyBrush = Brush.verticalGradient(
+            colors = listOf(palette.top, palette.bottom),
+            startY = cy - baseRadius * 1.19f,
+            endY = cy + baseRadius,
+        )
+        drawPath(path = mainPath, brush = bodyBrush)
+
+        val baseEyeW = baseRadius * 0.204f
+        val baseEyeH = baseEyeW * 2.105f
+        val eyeCorner = CornerRadius(baseEyeW * 0.5f, baseEyeW * 0.5f)
+        val leftCenter = Offset(cx - baseRadius * 0.428f, cy - baseRadius * 0.296f)
+        val rightCenter = Offset(cx + baseRadius * 0.012f, cy - baseRadius * 0.234f)
+        rotate(degrees = 8f, pivot = leftCenter) {
+            drawRoundRect(
+                color = palette.eye,
+                topLeft = Offset(leftCenter.x - baseEyeW / 2f, leftCenter.y - baseEyeH / 2f),
+                size = Size(baseEyeW, baseEyeH),
+                cornerRadius = eyeCorner,
+            )
+        }
+        rotate(degrees = 8f, pivot = rightCenter) {
+            drawRoundRect(
+                color = palette.eye,
+                topLeft = Offset(rightCenter.x - baseEyeW / 2f, rightCenter.y - baseEyeH / 2f),
+                size = Size(baseEyeW, baseEyeH),
+                cornerRadius = eyeCorner,
+            )
+        }
+    }
+}
+
+/**
  * Живой процедурный персонаж Кумо — плавный на 120 Гц, без рывков и застревающих жестов.
  */
 @Composable
@@ -251,6 +338,17 @@ fun MascotCharacter(
     lookTargetOffset: Offset = Offset.Zero,
     onPoke: (() -> Unit)? = null,
 ) {
+    // Быстрый путь для компактного бейджа на рабочем столе: 0 аниматоров, 0 корутин, 0 фоновых перерисовок!
+    if (compact) {
+        CompactMascotCharacter(
+            size = size,
+            style = style,
+            drawBadgeCircle = drawBadgeCircle,
+            modifier = modifier,
+        )
+        return
+    }
+
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
 

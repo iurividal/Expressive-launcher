@@ -81,6 +81,10 @@ internal class AssistantController(
     private var resumeListenJob: Job? = null
     private val apiHistory = ArrayList<JSONObject>()
 
+    init {
+        CloudAiClient.initDeviceId(context)
+    }
+
     val voice = VoiceController(
         context = context,
         onPartialText = { partial -> inputText = partial },
@@ -99,12 +103,15 @@ internal class AssistantController(
         onSpeakingChanged = { speaking ->
             isSpeaking = speaking
             if (speaking) {
+                resumeListenJob?.cancel()
                 activity = MascotActivity.SPEAKING
             } else {
                 if (activity == MascotActivity.SPEAKING) {
                     activity = MascotActivity.IDLE
                 }
                 scheduleEmotionDecay(3400L)
+                // После того как Кумо договорил — один раз мягко включаем микрофон для продолжения диалога
+                schedulePostSpeakListen(420L)
             }
         },
         onVoiceError = { err ->
@@ -248,6 +255,7 @@ internal class AssistantController(
         val text = rawText.trim()
         if (text.isEmpty()) return
         inputText = ""
+        resumeListenJob?.cancel()
         cancelGeneration()
         voice.stopSpeaking()
 
@@ -448,9 +456,19 @@ internal class AssistantController(
             }
 
             // Если в этом раунде были только изменяющие действия (а не поиск/чтение состояния),
-            // следующий раунд сразу генерирует живой финальный ответ с эмоцией без лишних вызовов
-            val readOnlyTools = setOf("search_apps", "list_widgets", "get_launcher_state")
-            if (roundToolCalls.none { it.name in readOnlyTools }) {
+            // сразу завершаем без второго лишнего сетевого запроса к ИИ — вдвое быстрее и экономит ~50% токенов!
+            val readOnlyTools = setOf("search_apps", "list_widgets", "get_launcher_state", "get_device_info")
+            val needsFollowupRead = roundToolCalls.any { tc ->
+                tc.name in readOnlyTools ||
+                    (tc.name == "manage_plugins" && tc.arguments.optString("action").equals("list", ignoreCase = true))
+            }
+            if (!needsFollowupRead && collectedCards.isNotEmpty()) {
+                finalVisibleText = textSoFar.ifEmpty {
+                    collectedCards.joinToString(" · ") { it.title }
+                }
+                break
+            }
+            if (!needsFollowupRead) {
                 allowToolsThisRound = false
             }
         }
@@ -550,8 +568,27 @@ internal class AssistantController(
         }
     }
 
+    /** Однократно включает микрофон после завершения озвучки TTS (без бесконечных перезапусков). */
+    private fun schedulePostSpeakListen(delayMs: Long) {
+        resumeListenJob?.cancel()
+        if (!open || userTypingFocused || micManuallyPaused || !vm.settings.value.aiAutoListenOnOpen) return
+        resumeListenJob = scope.launch {
+            delay(delayMs)
+            if (!open || userTypingFocused || micManuallyPaused || isSpeaking || activeJob?.isActive == true || voice.isListening) {
+                return@launch
+            }
+            val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.RECORD_AUDIO,
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasMicPerm) {
+                startVoiceListening()
+            }
+        }
+    }
+
     private fun trimApiHistory() {
-        while (apiHistory.size > 18) apiHistory.removeAt(0)
+        while (apiHistory.size > 8) apiHistory.removeAt(0)
     }
 
     fun release() {

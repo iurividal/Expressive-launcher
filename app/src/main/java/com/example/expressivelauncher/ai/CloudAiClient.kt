@@ -1,5 +1,8 @@
 package com.example.expressivelauncher.ai
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.provider.Settings as AndroidSettings
 import com.example.expressivelauncher.BuildConfig
 import com.example.expressivelauncher.data.AiProvider
 import com.example.expressivelauncher.data.Settings
@@ -20,6 +23,8 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.UUID
 
 sealed interface CloudAiEvent {
     data class Emotion(val expression: MascotExpression) : CloudAiEvent
@@ -83,6 +88,37 @@ object CloudAiClient {
 
     @Volatile
     private var lastPrewarmMs: Long = 0L
+
+    @Volatile
+    private var cachedDeviceId: String = ""
+
+    /**
+     * Формирует стабильный анонимный SHA-256 идентификатор устройства (без персональных данных и без разрешений),
+     * чтобы переключение VPN / смена IP не сбрасывали дневной лимит бесплатного пула.
+     */
+    @SuppressLint("HardwareIds")
+    fun initDeviceId(context: Context) {
+        if (cachedDeviceId.isNotEmpty()) return
+        val appCtx = context.applicationContext
+        val rawId = runCatching {
+            AndroidSettings.Secure.getString(appCtx.contentResolver, AndroidSettings.Secure.ANDROID_ID)
+        }.getOrNull()?.trim().orEmpty()
+        val seed = if (rawId.length >= 8 && rawId != "9774d56d682e549c") {
+            "el_aid_v1:$rawId"
+        } else {
+            val prefs = appCtx.getSharedPreferences("kumo_client_id", Context.MODE_PRIVATE)
+            val saved = prefs.getString("anon_id", null)
+            if (!saved.isNullOrBlank()) {
+                saved
+            } else {
+                val created = "el_rnd_v1:${UUID.randomUUID()}"
+                prefs.edit().putString("anon_id", created).apply()
+                created
+            }
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(seed.toByteArray(Charsets.UTF_8))
+        cachedDeviceId = digest.take(16).joinToString("") { "%02x".format(it) }
+    }
 
     /** Фоновый прогрев DNS + TLS 1.3 при открытии Кумо — ускоряет первый ответ на 150–400 мс. */
     suspend fun prewarmConnection(config: AiEndpointConfig) = withContext(Dispatchers.IO) {
@@ -267,6 +303,9 @@ object CloudAiClient {
             setRequestProperty("Accept", "text/event-stream")
             setRequestProperty("X-App-Client", "expressive-launcher")
             setRequestProperty("X-App-Version", BuildConfig.VERSION_NAME)
+            if (cachedDeviceId.isNotEmpty()) {
+                setRequestProperty("X-Device-Id", cachedDeviceId)
+            }
         }
         try {
             val code = conn.responseCode

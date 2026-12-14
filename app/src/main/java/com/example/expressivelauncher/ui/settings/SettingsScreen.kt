@@ -179,6 +179,9 @@ import com.example.expressivelauncher.ui.home.HomeActions
 import com.example.expressivelauncher.ui.theme.PaletteStyles
 import com.example.expressivelauncher.ui.theme.SeedColors
 import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.CenterFocusWeak
+import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material.icons.rounded.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Waves
@@ -231,12 +234,33 @@ fun SettingsScreen(vm: LauncherViewModel, actions: HomeActions, onClose: () -> U
     val fx = LocalFx.current
     val glass = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.glass
     val dark = cs.surface.luminance() < 0.5f
+    val ripplePreviewWave = remember { com.example.expressivelauncher.ui.components.WakeWave() }
+    var ripplePreviewTick by remember { mutableIntStateOf(0) }
+    var ripplePreviewOrigin by remember { mutableStateOf(com.example.expressivelauncher.data.UnlockRippleOrigin.BOTTOM) }
+    var ripplePreviewSpeed by remember { mutableStateOf(1.25f) }
+    var ripplePreviewIntensity by remember { mutableStateOf(0.70f) }
+    LaunchedEffect(ripplePreviewTick) {
+        if (ripplePreviewTick <= 0) return@LaunchedEffect
+        ripplePreviewWave.arm(
+            com.example.expressivelauncher.data.HomeOpenAnim.PIXEL,
+            ripplePreviewOrigin,
+            ripplePreviewSpeed,
+            ripplePreviewIntensity,
+        )
+        val dur = (ripplePreviewWave.durationMs() / fx.speed).toInt().coerceAtLeast(180)
+        androidx.compose.animation.core.animate(
+            0f,
+            1f,
+            animationSpec = androidx.compose.animation.core.tween(dur, easing = androidx.compose.animation.core.LinearEasing),
+        ) { v, _ -> ripplePreviewWave.time = v }
+    }
     // Настройки — всегда на чистом сплошном фоне без стеклянного эффекта обоев.
     val pageBg = when {
         !glass -> cs.surface
         dark -> Color(0xFF0B0C10)
         else -> Color(0xFFF2F2F7)
     }
+    Box(Modifier.fillMaxSize()) {
     AnimatedContent(
         targetState = page,
         transitionSpec = {
@@ -338,7 +362,12 @@ fun SettingsScreen(vm: LauncherViewModel, actions: HomeActions, onClose: () -> U
                     SettingsPage.THEMES -> ThemesPage(vm)
                     SettingsPage.COLORS -> ColorsPage(vm)
                     SettingsPage.FONTS -> FontsPage(vm, actions)
-                    SettingsPage.MOTION -> MotionPage(vm, actions)
+                    SettingsPage.MOTION -> MotionPage(vm, actions) { origin, speed, intensity ->
+                        ripplePreviewOrigin = origin
+                        ripplePreviewSpeed = speed
+                        ripplePreviewIntensity = intensity
+                        ripplePreviewTick++
+                    }
                     SettingsPage.ICONS -> IconsPage(vm, actions) { page = SettingsPage.ICON_THEMES }
                     SettingsPage.ICON_THEMES -> IconThemesPage(vm, actions)
                     SettingsPage.HOME_SCREEN -> HomeScreenPage(vm) { page = SettingsPage.SEARCH_BAR }
@@ -360,6 +389,11 @@ fun SettingsScreen(vm: LauncherViewModel, actions: HomeActions, onClose: () -> U
         }
         }
     }
+    com.example.expressivelauncher.ui.components.PixelUnlockOverlay(
+        wave = ripplePreviewWave,
+        modifier = Modifier.fillMaxSize(),
+    )
+    }
 }
 
 // ---------------------------------------------------------------- главная
@@ -376,7 +410,7 @@ private val searchIndex = listOf(
     R.string.font_import to SettingsPage.FONTS, R.string.clock_font to SettingsPage.FONTS,
     R.string.corner_scale to SettingsPage.COLORS, R.string.motion to SettingsPage.MOTION,
     R.string.anim_speed to SettingsPage.MOTION, R.string.anim_bounce to SettingsPage.MOTION, R.string.page_transition to SettingsPage.MOTION,
-    R.string.wake_wave to SettingsPage.MOTION, R.string.home_open_anim to SettingsPage.MOTION, R.string.lite_power_save to SettingsPage.MOTION, R.string.blur_strength to SettingsPage.MOTION,
+    R.string.wake_wave to SettingsPage.MOTION, R.string.home_open_anim to SettingsPage.MOTION, R.string.unlock_ripple_anim to SettingsPage.MOTION, R.string.lite_power_save to SettingsPage.MOTION, R.string.blur_strength to SettingsPage.MOTION,
     R.string.duotone_icons to SettingsPage.ICONS, R.string.language to SettingsPage.HOME,
     R.string.clock_align to SettingsPage.HOME_SCREEN, R.string.clock_size to SettingsPage.HOME_SCREEN, R.string.grid_padding to SettingsPage.HOME_SCREEN,
     R.string.dock_height to SettingsPage.HOME_SCREEN, R.string.show_date to SettingsPage.HOME_SCREEN, R.string.show_battery to SettingsPage.HOME_SCREEN,
@@ -769,7 +803,11 @@ private fun wallpaperSeeds(context: Context): List<Int> = runCatching {
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun MotionPage(vm: LauncherViewModel, actions: HomeActions) {
+private fun MotionPage(
+    vm: LauncherViewModel,
+    actions: HomeActions,
+    onPreviewRipple: (com.example.expressivelauncher.data.UnlockRippleOrigin, Float, Float) -> Unit = { _, _, _ -> },
+) {
     val s by vm.settings.collectAsState()
     val fx = LocalFx.current
     fun upd(f: (Settings) -> Settings) = vm.updateSettings(f)
@@ -853,7 +891,28 @@ private fun MotionPage(vm: LauncherViewModel, actions: HomeActions) {
                 com.example.expressivelauncher.data.HomeOpenAnim.FADE to stringResource(R.string.home_anim_fade),
             ),
             s.homeOpenAnim,
-        ) { v -> upd { it.copy(homeOpenAnim = v, wakeWave = v != com.example.expressivelauncher.data.HomeOpenAnim.OFF) } }
+        ) { v ->
+            upd { it.copy(homeOpenAnim = v, wakeWave = v != com.example.expressivelauncher.data.HomeOpenAnim.OFF) }
+            if (v == com.example.expressivelauncher.data.HomeOpenAnim.PIXEL) {
+                onPreviewRipple(s.unlockRippleOrigin, s.unlockRippleSpeed, s.unlockRippleIntensity)
+            }
+        }
+        if (s.homeOpenAnim == com.example.expressivelauncher.data.HomeOpenAnim.PIXEL) {
+            UnlockRipplePicker(
+                selected = s.unlockRippleOrigin,
+                speed = s.unlockRippleSpeed,
+                intensity = s.unlockRippleIntensity,
+                onSelect = { origin ->
+                    upd { it.copy(unlockRippleOrigin = origin) }
+                    onPreviewRipple(origin, s.unlockRippleSpeed, s.unlockRippleIntensity)
+                },
+                onSpeedChange = { speed -> upd { it.copy(unlockRippleSpeed = speed) } },
+                onIntensityChange = { intensity -> upd { it.copy(unlockRippleIntensity = intensity) } },
+                onPreview = {
+                    onPreviewRipple(s.unlockRippleOrigin, s.unlockRippleSpeed, s.unlockRippleIntensity)
+                },
+            )
+        }
     }
     SettingsSection(stringResource(R.string.blur)) {
         if (Build.VERSION.SDK_INT >= 31) {
@@ -889,6 +948,151 @@ private fun MotionPage(vm: LauncherViewModel, actions: HomeActions) {
     SettingsSection(stringResource(R.string.performance)) {
         ToggleItem(Icons.Rounded.BatterySaver, stringResource(R.string.lite_power_save), stringResource(R.string.lite_power_save_hint), s.liteOnPowerSave) { v -> upd { it.copy(liteOnPowerSave = v) } }
         if (fx.lite) GroupItem { Box(Modifier.padding(12.dp)) { InfoCard(Icons.Rounded.BatterySaver, stringResource(R.string.lite_active)) } }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun UnlockRipplePicker(
+    selected: com.example.expressivelauncher.data.UnlockRippleOrigin,
+    speed: Float,
+    intensity: Float,
+    onSelect: (com.example.expressivelauncher.data.UnlockRippleOrigin) -> Unit,
+    onSpeedChange: (Float) -> Unit,
+    onIntensityChange: (Float) -> Unit,
+    onPreview: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val haptics = LocalHaptics.current
+    val options = listOf(
+        Triple(com.example.expressivelauncher.data.UnlockRippleOrigin.BOTTOM, Icons.Rounded.KeyboardDoubleArrowUp, R.string.unlock_ripple_bottom),
+        Triple(com.example.expressivelauncher.data.UnlockRippleOrigin.FINGERPRINT, Icons.Rounded.CenterFocusWeak, R.string.unlock_ripple_fingerprint),
+        Triple(com.example.expressivelauncher.data.UnlockRippleOrigin.CENTER, Icons.Rounded.GpsFixed, R.string.unlock_ripple_center),
+    )
+    val selectedLabel = stringResource(options.first { it.first == selected }.third)
+    GroupItem {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    stringResource(R.string.unlock_ripple_anim),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = cs.onSurface,
+                )
+                Text(
+                    selectedLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = cs.primary,
+                )
+            }
+            Text(
+                stringResource(R.string.unlock_ripple_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(30.dp))
+                    .background(cs.surfaceContainerHighest.copy(alpha = 0.75f))
+                    .padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                options.forEachIndexed { idx, (origin, icon, labelRes) ->
+                    val isSelected = origin == selected
+                    val containerColor by animateColorAsState(
+                        if (isSelected) cs.primary else cs.surfaceContainerLow,
+                        MaterialTheme.motionScheme.fastEffectsSpec(),
+                        label = "rippleSegBg",
+                    )
+                    val contentColor by animateColorAsState(
+                        if (isSelected) cs.onPrimary else cs.onSurfaceVariant,
+                        MaterialTheme.motionScheme.fastEffectsSpec(),
+                        label = "rippleSegFg",
+                    )
+                    val corner = if (isSelected) 24.dp else 10.dp
+                    val shape = RoundedCornerShape(
+                        topStart = if (idx == 0) 24.dp else corner,
+                        bottomStart = if (idx == 0) 24.dp else corner,
+                        topEnd = if (idx == options.lastIndex) 24.dp else corner,
+                        bottomEnd = if (idx == options.lastIndex) 24.dp else corner,
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .clip(shape)
+                            .background(containerColor)
+                            .clickable {
+                                haptics.play(com.example.expressivelauncher.ui.components.HapticKind.TICK, com.example.expressivelauncher.ui.components.HapticGroup.TOUCH)
+                                onSelect(origin)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = stringResource(labelRes),
+                            tint = contentColor,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        stringResource(R.string.unlock_ripple_speed),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurface,
+                    )
+                    Text(
+                        "×" + String.format(Locale.US, "%.2f", speed),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = cs.primary,
+                    )
+                }
+                androidx.compose.material3.Slider(
+                    value = speed,
+                    onValueChange = { onSpeedChange((it * 20f).roundToInt() / 20f) },
+                    onValueChangeFinished = onPreview,
+                    valueRange = 0.5f..2.0f,
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        stringResource(R.string.unlock_ripple_intensity),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurface,
+                    )
+                    Text(
+                        "${(intensity * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = cs.primary,
+                    )
+                }
+                androidx.compose.material3.Slider(
+                    value = intensity,
+                    onValueChange = { onIntensityChange((it * 20f).roundToInt() / 20f) },
+                    onValueChangeFinished = onPreview,
+                    valueRange = 0.2f..1.5f,
+                )
+            }
+        }
     }
 }
 

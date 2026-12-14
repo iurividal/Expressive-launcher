@@ -195,6 +195,7 @@ class LaunchFlight internal constructor(
     internal var animToken: Int = 0
     /** Приложение ещё предстоит запустить на этом открытии: запуск ждёт, пока карточка почти заполнит экран. */
     internal var needsLaunch = true
+    internal var openedAtMs: Long = android.os.SystemClock.uptimeMillis()
 }
 
 /**
@@ -283,11 +284,19 @@ class LaunchPortal(private val scope: CoroutineScope) {
     ) {
         // Пользователь явно нажал на значок — окно лаунчера на экране, сбрасываем возможный зависший флаг hidden
         hidden = false
+        val safeFrom = if (
+            from.left.isFinite() && from.top.isFinite() && from.right.isFinite() && from.bottom.isFinite() &&
+            from.width >= 4f && from.height >= 4f
+        ) from else Rect(0f, 0f, 128f, 128f)
         val cur = current
         if (cur != null && cur.appKey == appKey && cur.source == source) {
-            // Повторный тап во время открытия ничего не делает: второго запуска и второй анимации нет
-            if (cur.phase != LaunchPhase.Closing) return
+            // Повторный тап во время активного раскрытия ничего не делает; но если карточка зависла в Open
+            // после неудачного/прозрачного запуска — разрешаем повторное открытие
+            val staleOpen = cur.phase == LaunchPhase.Open &&
+                (pauses() > cur.pauseMark || android.os.SystemClock.uptimeMillis() - cur.openedAtMs > 500L)
+            if (cur.phase != LaunchPhase.Closing && !staleOpen) return
             cur.launch = launch
+            cur.openedAtMs = android.os.SystemClock.uptimeMillis()
             runOpen(cur, pauses)
             return
         }
@@ -297,13 +306,14 @@ class LaunchPortal(private val scope: CoroutineScope) {
             away.remove(back)
             if (cur != null) sendAway(cur)
             back.launch = launch
+            back.openedAtMs = android.os.SystemClock.uptimeMillis()
             current = back
             runOpen(back, pauses)
             return
         }
         if (cur != null) sendAway(cur)
         val f = LaunchFlight(
-            appKey, source, look, ShapeMorphs.polygon(shape), ShapeMorphs.window(shape), from, pauses(), launch, endColor,
+            appKey, source, look, ShapeMorphs.polygon(shape), ShapeMorphs.window(shape), safeFrom, pauses(), launch, endColor,
             tile = tile, iconPx = iconPx, tileCornerPx = tileCornerPx, tileColor = tileColor,
         )
         current = f
@@ -312,28 +322,58 @@ class LaunchPortal(private val scope: CoroutineScope) {
 
     /** «Домой» или «Назад» из приложения. [keepFree] — меню приложений останется открытым, окно можно вернуть в него. */
     fun close(keepFree: Boolean = true) {
+        lastLaunchKey = ""
+        lastLaunchAtMs = 0L
         val f = current ?: return
-        if (f.phase == LaunchPhase.Closing) return
+        f.needsLaunch = false
+        if (f.phase == LaunchPhase.Closing) {
+            // Если меню приложений закрывается жестом «Домой» уже во время возврата, перенаправляем окно в центр
+            if (!keepFree && f.source is LaunchSource.Free && f.mode != AnchorMode.CENTER) {
+                f.mode = AnchorMode.CENTER
+                f.fade = true
+            }
+            return
+        }
         startClosing(f, specs.close, keepFree)
     }
 
     /**
-     * Лаунчер скрыт целиком (onStop). Карточку не убираем: иначе при возвращении на стол нечего
-     * втягивать в значок. Только перестаём её рисовать, чтобы она не попала в снимок для обзора.
+     * Лаунчер скрыт целиком (onStop). Карточку запущенного приложения сохраняем (но не рисуем,
+     * чтобы не попала в снимок обзора), а незапущенные или уже сворачивающиеся — сразу убираем,
+     * чтобы при быстром возвращении не всплыл чужой или зависший перелёт.
      */
     fun onHidden() {
         hidden = true
         away.toList().forEach(::finish)
+        val f = current ?: return
+        if (f.phase == LaunchPhase.Closing || f.needsLaunch) {
+            finish(f)
+            return
+        }
+        if (f.phase == LaunchPhase.Opening) {
+            // Приложение уже запущено: фиксируем карточку в Open (1f), чтобы onResumed всегда сворачивал её чисто сверху
+            val token = ++f.animToken
+            f.job?.cancel()
+            f.job = null
+            f.phase = LaunchPhase.Open
+            scope.launch {
+                if (current === f && f.animToken == token && f.phase == LaunchPhase.Open) {
+                    runCatching { f.anim.snapTo(1f) }
+                }
+            }
+        }
     }
 
     /**
      * Лаунчер снова на переднем плане. Если показалось приложение — окно втягивается в свой значок тем же
-     * движением, что и раскрывалось.
+     * движением, что и раскрывалось. [keepFree] == false, если возврат был жестом «Домой» и шторка уже закрыта.
      */
-    fun onResumed(pauses: Int) {
+    fun onResumed(pauses: Int, keepFree: Boolean = true) {
         hidden = false
+        lastLaunchKey = ""
+        lastLaunchAtMs = 0L
         val f = current ?: return
-        if (pauses > f.pauseMark) close()
+        if (pauses > f.pauseMark || f.phase == LaunchPhase.Open) close(keepFree = keepFree)
     }
 
     /** Мгновенно убирает всё: значки видимы, стол в исходном состоянии. */
@@ -807,7 +847,7 @@ private fun DrawScope.drawFlight(
     val bottom = lerpF(cy + halfH, size.height, tY) + arcOffsetY
     val w = right - left
     val h = bottom - top
-    if (w <= 0f || h <= 0f) return
+    if (!w.isFinite() || !h.isFinite() || !left.isFinite() || !top.isFinite() || w <= 0f || h <= 0f) return
 
     val m = (tX * 0.45f + tY * 0.55f).coerceIn(0f, 1f)
     val tSquare = min(tX, tY).coerceIn(0f, 1f)
@@ -915,7 +955,10 @@ private fun DrawScope.drawFlight(
     // к широкой плите с квадратным значком по центру, а не сжимается в значок 1×1
     val restIcon = (if (f.iconPx > 0f) f.iconPx else anchor.width) * grow
     val iconSize = min(min(w, h), lerpF(restIcon, iconTargetPx, smooth(0f, 1f, m)))
+    if (!iconSize.isFinite() || iconSize < 1f) return
     val topLeft = Offset((left + right) / 2f - iconSize / 2f, (top + bottom) / 2f - iconSize / 2f)
+    val insetPx = iconSize * look.inset
+    val dstSide = (iconSize - 2f * insetPx).toInt().coerceAtLeast(1)
     val draw: () -> Unit = {
         if (clip && !f.tile) drawRect(look.background, topLeft, Size(iconSize, iconSize), alpha = iconAlpha)
         drawImage(
@@ -923,8 +966,8 @@ private fun DrawScope.drawFlight(
             srcOffset = IntOffset.Zero,
             srcSize = IntSize(image.width, image.height),
             // Значок в стеклянной подложке: рисунок меньше плашки, как на столе
-            dstOffset = IntOffset((topLeft.x + iconSize * look.inset).toInt(), (topLeft.y + iconSize * look.inset).toInt()),
-            dstSize = IntSize((iconSize * (1f - 2f * look.inset)).toInt(), (iconSize * (1f - 2f * look.inset)).toInt()),
+            dstOffset = IntOffset((topLeft.x + insetPx).toInt(), (topLeft.y + insetPx).toInt()),
+            dstSize = IntSize(dstSide, dstSide),
             alpha = iconAlpha,
             colorFilter = look.filter,
             filterQuality = FilterQuality.Medium,

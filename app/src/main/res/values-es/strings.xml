@@ -661,6 +661,13 @@
     <string name="home_anim_zoom">Ampliar</string>
     <string name="home_anim_cascade">Cascada</string>
     <string name="home_anim_fade">Fundido</string>
+    <string name="unlock_ripple_anim">Animación de onda</string>
+    <string name="unlock_ripple_hint">Dirección de la onda luminosa con destellos al desbloquear (toca para previsualizar)</string>
+    <string name="unlock_ripple_bottom">Desde abajo</string>
+    <string name="unlock_ripple_fingerprint">Zona de huella</string>
+    <string name="unlock_ripple_center">Desde el centro</string>
+    <string name="unlock_ripple_speed">Velocidad de onda</string>
+    <string name="unlock_ripple_intensity">Intensidad de onda</string>
     <string name="home_menu_style">Menú de inicio</string>
     <string name="home_menu_style_hint">Botones grandes o menú compacto con fondos rápidos al estilo Lawnchair</string>
     <string name="home_menu_expressive">Botones grandes</string>

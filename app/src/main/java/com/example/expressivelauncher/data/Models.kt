@@ -117,6 +117,9 @@ enum class HomeMenuStyle { EXPRESSIVE, LAWNCHAIR }
 /** Анимация открытия / разблокировки главного экрана. */
 enum class HomeOpenAnim { OFF, PIXEL, WAVE, ZOOM_IN, CASCADE, FADE }
 
+/** Откуда расходится световая волна разблокировки (Ripple Animation). */
+enum class UnlockRippleOrigin { BOTTOM, FINGERPRINT, CENTER }
+
 /** Стиль анимации запуска и закрытия приложений. */
 enum class LaunchAnimStyle { EXPRESSIVE, IOS, HYPEROS, ONE_UI }
 
@@ -211,6 +214,9 @@ data class Settings(
     val pageTransition: PageTransition = PageTransition.DEPTH,
     val wakeWave: Boolean = true,
     val homeOpenAnim: HomeOpenAnim = HomeOpenAnim.PIXEL,
+    val unlockRippleOrigin: UnlockRippleOrigin = UnlockRippleOrigin.BOTTOM,
+    val unlockRippleSpeed: Float = 1.25f,
+    val unlockRippleIntensity: Float = 0.70f,
     val homeMenuStyle: HomeMenuStyle = HomeMenuStyle.EXPRESSIVE,
     val showWorkTabs: Boolean = true,
     val liteOnPowerSave: Boolean = true,

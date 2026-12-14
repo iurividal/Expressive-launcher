@@ -14,16 +14,18 @@ import androidx.compose.ui.unit.dp
 
 /** Draws the same gradual veil as the settings in Expressive Keyboard. */
 fun Modifier.scrollEdgeFade(top: Dp, bottom: Dp, tint: Color): Modifier = drawWithCache {
-    val topHeight = if (top > 0.dp) (top + 28.dp).toPx().coerceAtMost(size.height * .42f) else 0f
+    val topHeight = if (top > 0.dp) (top + 68.dp).toPx().coerceAtMost(size.height * .45f) else 0f
     val bottomHeight = if (bottom > 0.dp) (bottom + 34.dp).toPx().coerceAtMost(size.height * .42f) else 0f
-    val colors = listOf(.98f, .92f, .76f, .48f, .22f, .06f, 0f)
-    val stops = listOf(0f, .22f, .44f, .64f, .80f, .92f, 1f)
+    val topColors = listOf(.98f, .95f, .88f, .64f, .34f, .10f, 0f)
+    val topStops = listOf(0f, .24f, .46f, .66f, .82f, .93f, 1f)
+    val bottomColors = listOf(.98f, .92f, .76f, .48f, .22f, .06f, 0f)
+    val bottomStops = listOf(0f, .22f, .44f, .64f, .80f, .92f, 1f)
     val topBrush = if (topHeight > 0f) Brush.verticalGradient(
-        *stops.zip(colors.map { tint.copy(alpha = it) }).toTypedArray(), endY = topHeight,
+        *topStops.zip(topColors.map { tint.copy(alpha = it) }).toTypedArray(), endY = topHeight,
     ) else null
     val bottomStart = size.height - bottomHeight
     val bottomBrush = if (bottomHeight > 0f) Brush.verticalGradient(
-        *stops.zip(colors.map { tint.copy(alpha = it) }).asReversed()
+        *bottomStops.zip(bottomColors.map { tint.copy(alpha = it) }).asReversed()
             .map { (position, color) -> (1f - position) to color }.toTypedArray(),
         startY = bottomStart, endY = size.height,
     ) else null

@@ -693,6 +693,13 @@
     <string name="home_anim_zoom">Zoom in</string>
     <string name="home_anim_cascade">Cascade</string>
     <string name="home_anim_fade">Fade</string>
+    <string name="unlock_ripple_anim">Ripple animation</string>
+    <string name="unlock_ripple_hint">Direction of the luminous sparkle wave on unlock (tap to preview)</string>
+    <string name="unlock_ripple_bottom">From bottom</string>
+    <string name="unlock_ripple_fingerprint">Fingerprint area</string>
+    <string name="unlock_ripple_center">From center</string>
+    <string name="unlock_ripple_speed">Ripple speed</string>
+    <string name="unlock_ripple_intensity">Ripple intensity</string>
     <string name="home_menu_style">Home screen menu</string>
     <string name="home_menu_style_hint">Large buttons or compact menu with quick wallpapers (Lawnchair style)</string>
     <string name="home_menu_expressive">Large buttons</string>

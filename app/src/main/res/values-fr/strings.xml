@@ -661,6 +661,13 @@
     <string name="home_anim_zoom">Zoom</string>
     <string name="home_anim_cascade">Cascade</string>
     <string name="home_anim_fade">Fondu</string>
+    <string name="unlock_ripple_anim">Animation d’onde</string>
+    <string name="unlock_ripple_hint">Direction de l’onde lumineuse scintillante au déverrouillage (appuyer pour l’aperçu)</string>
+    <string name="unlock_ripple_bottom">Depuis le bas</string>
+    <string name="unlock_ripple_fingerprint">Zone d’empreinte</string>
+    <string name="unlock_ripple_center">Depuis le centre</string>
+    <string name="unlock_ripple_speed">Vitesse de l’onde</string>
+    <string name="unlock_ripple_intensity">Intensité de l’onde</string>
     <string name="home_menu_style">Menu d’accueil</string>
     <string name="home_menu_style_hint">Grands boutons ou menu compact avec accès rapide aux fonds comme dans Lawnchair</string>
     <string name="home_menu_expressive">Grands boutons</string>

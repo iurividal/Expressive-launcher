@@ -104,8 +104,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.input.pointer.PointerEventPass
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -192,18 +195,23 @@ fun AppDrawer(
 
     // Фокус на поиск: по нажатию на капсулу на рабочем столе или автоматически (настройка)
     LaunchedEffect(searchRequest, isGlassTheme) {
-        if (!isGlassTheme && searchRequest > 0) { delay(120); runCatching { focus.requestFocus() } }
+        if (!isGlassTheme && searchRequest > 0) {
+            delay(120)
+            if (drawer.progress > 0.5f) runCatching { focus.requestFocus() }
+        }
     }
     val focusManager = LocalFocusManager.current
     val autoKeyboard = settings.autoKeyboard
+    val drawerScope = rememberCoroutineScope()
+    val liveSpatial by rememberUpdatedState(spatial)
     LaunchedEffect(autoKeyboard, isGlassTheme) {
-        snapshotFlow { drawer.progress >= 0.999f }.collect { open ->
+        snapshotFlow { drawer.progress >= 0.999f }.distinctUntilChanged().collect { open ->
             if (!isGlassTheme && open && autoKeyboard) runCatching { focus.requestFocus() }
         }
     }
     // Меню остаётся в композиции и после закрытия, поэтому поиск сбрасываем сами
     LaunchedEffect(Unit) {
-        snapshotFlow { drawer.progress <= 0.001f }.collect { closed ->
+        snapshotFlow { drawer.progress <= 0.001f }.distinctUntilChanged().collect { closed ->
             if (closed) {
                 query = ""
                 overflow = false
@@ -219,17 +227,26 @@ fun AppDrawer(
     val context = androidx.compose.ui.platform.LocalContext.current
     val accent = com.example.expressivelauncher.ui.theme.LocalThemeSpec.current.accentChrome
     val launchApp: (AppInfo, Rect?) -> Unit = { app, rect ->
-        if (picking) onPick(app) else {
-            com.example.expressivelauncher.data.RecentApps.record(context, app.key)
+        if (picking) onPick(app) else if (drawer.progress >= 0.25f && (drawer.isTargetOpen || drawer.progress >= 0.85f)) {
             keyboard?.hide()
             focusManager.clearFocus(force = true)
             onLaunch(app, rect)
+            // Откладываем запись в «Недавние», чтобы ряд предложений/категорий не прыгал прямо под раскрывающимся значком
+            drawerScope.launch {
+                delay(280)
+                com.example.expressivelauncher.data.RecentApps.record(context, app.key)
+            }
         }
     }
-    val holdApp: (AppInfo, Rect) -> Unit = { app, rect -> if (picking) onPick(app) else onMenu(app, rect) }
+    val holdApp: (AppInfo, Rect) -> Unit = { app, rect ->
+        if (drawer.progress >= 0.35f) {
+            if (picking) onPick(app) else onMenu(app, rect)
+        }
+    }
     val connection = remember(screenHeightPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (screenHeightPx <= 1f) return Offset.Zero
                 if (source == NestedScrollSource.UserInput && available.y < 0f && drawer.progress < 1f) {
                     drawer.dragBy(-available.y / (screenHeightPx * 0.8f))
                     return Offset(0f, available.y)
@@ -238,6 +255,7 @@ fun AppDrawer(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (screenHeightPx <= 1f) return Offset.Zero
                 if (source == NestedScrollSource.UserInput && available.y > 0f) {
                     drawer.dragBy(-available.y / (screenHeightPx * 0.8f))
                     return Offset(0f, available.y)
@@ -246,20 +264,33 @@ fun AppDrawer(
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                if (drawer.progress < 1f) {
-                    drawer.settle(-available.y / screenHeightPx, spatial, openThreshold = 0.7f)
+                if (screenHeightPx <= 1f) return Velocity.Zero
+                if (drawer.progress < 1f || drawer.isDragging) {
+                    drawer.settle(-available.y / screenHeightPx, liveSpatial, openThreshold = 0.7f)
                     return available
                 }
                 return Velocity.Zero
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (screenHeightPx <= 1f) return Velocity.Zero
                 // Инерция прокрутки, докатившаяся до верха списка, не должна закрывать полностью открытое меню
-                if (available.y > 0f && drawer.progress < 1f) {
-                    drawer.settle(-available.y / screenHeightPx, spatial, openThreshold = 0.7f)
+                if ((available.y > 0f && drawer.progress < 1f) || drawer.isDragging) {
+                    drawer.settle(-available.y / screenHeightPx, liveSpatial, openThreshold = 0.7f)
                     return available
                 }
                 return Velocity.Zero
+            }
+        }
+    }
+    // Страховка: если все пальцы оторвались или жест оборвался без onPreFling, шторка никогда не зависнет на полпути
+    val releaseGuard = Modifier.pointerInput(drawer) {
+        awaitPointerEventScope {
+            while (true) {
+                val ev = awaitPointerEvent(PointerEventPass.Final)
+                if (drawer.isDragging && ev.changes.all { !it.pressed }) {
+                    drawer.settle(0f, liveSpatial, openThreshold = 0.7f)
+                }
             }
         }
     }
@@ -296,6 +327,7 @@ fun AppDrawer(
                     alpha = progress
                     translationY = if (progress <= 0.001f) size.height else (1f - progress) * 32.dp.toPx()
                 }
+                .then(releaseGuard)
                 .nestedScroll(connection),
         )
         return
@@ -334,6 +366,7 @@ fun AppDrawer(
                     },
                 ),
             )
+            .then(releaseGuard)
             .nestedScroll(connection),
     ) {
         CompositionLocalProvider(LocalContentColor provides onDrawer, LocalPicked provides picked, LocalDrawerLabel provides if (accent) onDrawer else Color.Unspecified) {
@@ -347,15 +380,18 @@ fun AppDrawer(
             // «Ручка» и заголовок — зона для закрытия протягиванием
             Column(
                 Modifier.draggable(
-                    rememberDraggableState { drawer.dragBy(-it / (screenHeightPx * 0.8f)) },
+                    rememberDraggableState { if (screenHeightPx > 1f) drawer.dragBy(-it / (screenHeightPx * 0.8f)) },
                     Orientation.Vertical,
-                    onDragStopped = { drawer.settle(-it / screenHeightPx, spatial, openThreshold = 0.7f) },
+                    onDragStopped = {
+                        val v = if (screenHeightPx > 1f) -it / screenHeightPx else 0f
+                        drawer.settle(v, liveSpatial, openThreshold = 0.7f)
+                    },
                 ),
             ) {
                 Box(Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
                     Box(
                         Modifier.width(36.dp).height(4.dp)
-                            .graphicsLayer { scaleX = 1f + (1f - drawer.progress) * 1.6f }
+                            .graphicsLayer { scaleX = 1f + (1f - drawer.progress.coerceIn(0f, 1f)) * 1.6f }
                             .clip(CircleShape).background(if (accent) ac.onSheet.copy(alpha = 0.4f) else cs.outlineVariant),
                     )
                 }
@@ -773,7 +809,7 @@ private fun AppsContent(apps: List<AppInfo>, drawer: DrawerState, onLaunch: (App
     val state = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     LaunchedEffect(state) {
-        snapshotFlow { drawer.progress <= 0.001f }.collect { closed -> if (closed) state.scrollToItem(0) }
+        snapshotFlow { drawer.progress <= 0.001f }.distinctUntilChanged().collect { closed -> if (closed) state.scrollToItem(0) }
     }
     var active by remember { mutableStateOf<Char?>(null) }
     var bubble by remember { mutableStateOf(' ') }

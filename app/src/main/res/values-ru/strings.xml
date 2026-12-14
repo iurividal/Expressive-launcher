@@ -697,6 +697,13 @@
     <string name="home_anim_zoom">Приближение</string>
     <string name="home_anim_cascade">Каскад</string>
     <string name="home_anim_fade">Проявление</string>
+    <string name="unlock_ripple_anim">Анимация волны</string>
+    <string name="unlock_ripple_hint">Направление световой волны с искрами при разблокировке (нажмите для предпросмотра)</string>
+    <string name="unlock_ripple_bottom">Снизу вверх</string>
+    <string name="unlock_ripple_fingerprint">От сканера</string>
+    <string name="unlock_ripple_center">Из центра</string>
+    <string name="unlock_ripple_speed">Скорость волны</string>
+    <string name="unlock_ripple_intensity">Интенсивность волны</string>
     <string name="home_menu_style">Меню рабочего стола</string>
     <string name="home_menu_style_hint">Крупные кнопки или компактное меню с обоями (как в Lawnchair)</string>
     <string name="home_menu_expressive">Крупные кнопки</string>
