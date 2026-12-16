@@ -1,0 +1,52 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK Licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build APKs
+        run: ./gradlew assembleRelease assembleDebug --stacktrace
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: expressive-launcher-apks
+          path: app/build/outputs/apk/**/*.apk
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.6-build-${{ github.run_number }}"
+          gh release create "$TAG" \
+            app/build/outputs/apk/release/*.apk \
+            app/build/outputs/apk/debug/*.apk \
+            --title "Expressive Launcher v1.6 (Build ${{ github.run_number }})" \
+            --notes "Compilação automatizada do Expressive Launcher."
